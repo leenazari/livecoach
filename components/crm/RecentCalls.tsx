@@ -5,7 +5,7 @@ import Link from "next/link";
 import { crmFetch, getCached } from "@/lib/crm";
 import CompanyLinkPicker from "@/components/crm/CompanyLinkPicker";
 
-type CallState = "scored" | "summarising" | "failed" | "unrecorded";
+type CallState = "scored" | "summarising" | "failed" | "unrecorded" | "recording";
 
 type Call = {
   id: string;
@@ -17,6 +17,7 @@ type Call = {
   state?: CallState;
   session_id?: string | null;
   error?: string | null;
+  hasTranscript?: boolean;
   needsClient?: boolean;
   sharedCall?: boolean;
 };
@@ -56,15 +57,17 @@ export default function RecentCalls() {
   const [calls, setCalls] = useState<Call[]>(() => (seed || []).slice(0, 8));
   const [loaded, setLoaded] = useState<boolean>(() => !!seed);
   const [assigningId, setAssigningId] = useState<string>("");
+  const [readFailed, setReadFailed] = useState(false);
   const [retrying, setRetrying] = useState<string>("");
 
   const load = () => {
     crmFetch<{ calls: Call[] }>("/api/crm/calls")
       .then((d) => {
+        setReadFailed(false);
         setCalls((d.calls || []).slice(0, 8));
         setLoaded(true);
       })
-      .catch(() => setLoaded(true));
+      .catch(() => { setReadFailed(true); setLoaded(true); });
   };
   useEffect(() => {
     load();
@@ -88,7 +91,7 @@ export default function RecentCalls() {
   // A call still summarising will finish on its own, so poll gently while any
   // are in flight rather than making the user reload to find out.
   useEffect(() => {
-    if (!calls.some((c) => stateOf(c) === "summarising")) return;
+    if (!calls.some((c) => ["summarising", "recording"].includes(stateOf(c)))) return;
     const t = setInterval(load, 20000);
     return () => clearInterval(t);
   }, [calls]);
@@ -144,7 +147,7 @@ export default function RecentCalls() {
     }
   };
 
-  if (loaded && calls.length === 0) return null;
+  if (loaded && !readFailed && calls.length === 0) return null;
   const unassigned = calls.filter(
     (c) => c.needsClient ?? (!c.company_id && !c.company)
   ).length;
@@ -173,6 +176,11 @@ export default function RecentCalls() {
           see all ↗
         </Link>
       </div>
+      {readFailed && (
+        <p role="status" className="mb-2 text-sm text-amber">Could not load the latest calls.{" "}
+          <button type="button" className="underline" onClick={load}>Refresh calls</button>
+        </p>
+      )}
       <ul className="flex flex-col divide-y divide-edge/50">
         {calls.map((c) => {
           const st = stateOf(c);
@@ -184,6 +192,7 @@ export default function RecentCalls() {
               </span>
               <span className="font-mono text-[0.53rem] uppercase tracking-wider text-muted">
                 {fmt(c.created_at)}
+                {st === "recording" && <span className="ml-2 text-sage">transcript saving</span>}
                 {st === "summarising" && (
                   <span className="ml-2 text-sky/80">summarising…</span>
                 )}
@@ -209,6 +218,12 @@ export default function RecentCalls() {
                 <div className="min-w-0 flex-1">{label}</div>
               )}
               <div className="flex shrink-0 items-center gap-1.5">
+                {c.hasTranscript && st !== "scored" && (
+                  <a href={`/api/crm/calls/${encodeURIComponent(c.id)}/transcript`} download
+                    className="rounded-full border border-sage/50 px-2.5 py-1 font-mono text-[0.54rem] uppercase text-sage">
+                    Transcript ↓
+                  </a>
+                )}
                 {st === "failed" && (
                   <button
                     type="button"

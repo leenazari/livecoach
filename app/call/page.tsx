@@ -29,7 +29,7 @@ import { validMeetingUrl } from "@/lib/meeting-url";
 import { cleanResearchBackground } from "@/lib/research-format";
 import { pickPrimaryAttendee } from "@/lib/calendar-subject";
 import { scheduledCallSessionId } from "@/lib/scheduled-call-session";
-import { captureElapsedSeconds, type CallCaptureState } from "@/lib/call-capture-lifecycle";
+import { captureElapsedSeconds, transcriptWordCount, type CallCaptureState } from "@/lib/call-capture-lifecycle";
 import {
   estimateCost,
   usageCostUSD,
@@ -1324,6 +1324,18 @@ export default function CallPage() {
           }
           const occurrenceRoom = scheduledCallSessionId(upcoming, call.scheduled_at);
           if (!occurrenceRoom) throw new Error("This meeting's scheduled time could not be verified. Reopen it from your calls list.");
+          if (call.completed_at) {
+            const response = await fetch(`/api/interview/summary-status?sessionId=${encodeURIComponent(occurrenceRoom)}`, { cache: "no-store" });
+            const result = response.ok ? await response.json() : null;
+            if (result?.state === "ready" && result.summaryId) {
+              router.replace(`/crm/calls/${encodeURIComponent(result.summaryId)}`);
+              return;
+            }
+            if (result?.hasTranscript || result?.attempts > 0) {
+              router.replace("/crm/calls");
+              return;
+            }
+          }
           setRoom(occurrenceRoom);
           if (call) {
             if (call?.company_id && call?.company && !linkedCompanyRef.current) {
@@ -2907,6 +2919,7 @@ export default function CallPage() {
     // Stopping capture and freezing its estimate must not depend on there being
     // enough speech for a summary. A failed admission is not a running call.
     if (endRequestedRef.current) return;
+    endRequestedRef.current = true;
     callEndedAtRef.current ??= Date.now();
     callLiveRef.current = false;
     setCallLive(false);
@@ -2925,9 +2938,32 @@ export default function CallPage() {
       .join("\n");
     // In recap mode (bot couldn't join), summarise from what the user said
     // happened instead of a live transcript.
-    const labelled =
+    let labelled =
       manualRecap && recapText.trim() ? recapText.trim() : transcriptLabelled;
+    // A late-opened tab can still be loading its first transcript. Check
+    // the private stored capture before declaring that the meeting was empty.
+    if (!manualRecap && sourceRef.current === "meet") {
+      setStatus("Checking the notetaker’s saved transcript…");
+      try {
+        const response = await fetch(`/api/meet/backfill?session=${encodeURIComponent(room)}`, {
+          cache: "no-store", signal: AbortSignal.timeout(20000),
+        });
+        if (!response.ok) throw new Error("Transcript lookup failed");
+        const { utterances } = await response.json();
+        if (!Array.isArray(utterances)) throw new Error("Transcript response incomplete");
+        const saved = utterances.filter(row => row.text?.trim())
+          .map(row => `${row.speaker?.trim() || "Speaker"}: ${row.text.trim()}`).join("\n");
+        if (transcriptWordCount(saved) > transcriptWordCount(labelled)) labelled = saved;
+      } catch {
+        if (labelled.length < 30) {
+          endRequestedRef.current = false;
+          setStatus("Could not check the saved transcript. Reopen this call from Recent Calls to check its recording and recap.");
+          return;
+        }
+      }
+    }
     if (labelled.length < 30) {
+      endRequestedRef.current = false;
       setStatus(
         manualRecap
           ? "add a little more to your recap to summarise"
@@ -2935,10 +2971,6 @@ export default function CallPage() {
       );
       return;
     }
-    // The five-minute timer and a manual tap can land together. Only one path
-    // may close, charge and summarise this session.
-    if (endRequestedRef.current) return;
-    endRequestedRef.current = true;
     cueAbortRef.current?.abort();
     // End the call NOW. The transcript is already captured in linesRef, so
     // summarising still works - but the live state stops: the cost meter
@@ -3065,9 +3097,7 @@ export default function CallPage() {
       }
     } catch (error: any) {
       console.error("Could not queue call summary", error);
-      setStatus("call saved. summary will retry automatically");
-      await new Promise((resolve) => setTimeout(resolve, 800));
-      router.push("/crm/calls");
+      setStatus("Could not confirm the recap was queued. Check Recent Calls for the saved transcript and recap.");
     } finally {
       setSummarising(false);
       setSummaryQueued(false);

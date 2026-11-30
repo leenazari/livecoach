@@ -1,6 +1,6 @@
 import { recoverCallActionPreparation } from "@/lib/call-action-preparation";
 import { NextResponse } from "next/server";
-import { supabaseAdmin } from "@/lib/supabase";
+import { supabaseAdmin, supabaseService } from "@/lib/supabase";
 import { runCallSummaryJob } from "@/lib/call-summary-jobs";
 import { listActiveAccountScopes } from "@/lib/automation-accounts";
 import { runWithServiceRecordScope } from "@/lib/service-scope";
@@ -95,6 +95,20 @@ async function runAccount(req: Request) {
     const haveSummary = new Set((sessions || [])
       .filter(s => callSummaryIsCurrent(latest.get(s.session_id), s))
       .map(s => s.session_id));
+    // Provider speech can arrive after a browser has already queued a recap.
+    // Recheck the saved source when that happens, even for a completed recap.
+    if (haveSummary.size) {
+      const { data: activity, error } = await supabaseService.rpc("recorded_call_sessions", {
+        p_workspace: accountScope.workspaceId, p_viewer: accountScope.userId,
+        p_sessions: Array.from(haveSummary),
+      });
+      if (error) throw error;
+      const byId = new Map((sessions || []).map(session => [session.session_id, session]));
+      for (const row of activity || []) {
+        const end = byId.get(row.session_id)?.ended_at;
+        if (end && Date.parse(row.last_speech_at) > Date.parse(end)) haveSummary.delete(row.session_id);
+      }
+    }
     const unattended = await recoverScheduledCallInputs(haveSummary, dueForRetry);
     const scheduledIds = new Set(unattended.scheduledSessionIds);
     // Canonical speech activity, not an old browser save, decides whether a
@@ -121,12 +135,12 @@ async function runAccount(req: Request) {
     const orphans = Array.from(sessionsById.values()).filter((s: any) => {
       if (!s.session_id || haveSummary.has(s.session_id)) return false;
       const t = typeof s.transcript === "string" ? s.transcript.trim() : "";
-      if (t.length < 500) return false; // too thin to be a real call
+      if (t.length < (scheduledIds.has(s.session_id) ? 30 : 500)) return false; // too thin to be a real call
       // Still live: no end stamp and active within the quiet window. Leave it.
       if (!s.ended_at && now - lastActivityMs(s) < QUIET_MS) return false;
       // Skip the user's own practice / mic-test sessions (no client, self only).
       const cand = String(s.candidate || "").toLowerCase();
-      if (!s.company_id && (cand === "" || cand.includes("lee nazari")) && t.length < 1500)
+      if (!scheduledIds.has(s.session_id) && !s.company_id && (cand === "" || cand.includes("lee nazari")) && t.length < 1500)
         return false;
       // Respect the back-off so repeat failures cannot hog every run.
       if (!dueForRetry(Number(s.summary_attempts || 0), s.summary_last_try))

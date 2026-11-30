@@ -79,7 +79,8 @@ assert.match(migration, /create or replace function public\.close_meet_bots_on_s
 // team-visible record.
 assert.match(backfill, /\.from\("meet_capture_subscribers"\)[\s\S]*?\.eq\("owner_id", accountScope\.userId\)[\s\S]*?\.eq\("session_id", session\)/);
 assert.match(backfill, /\.from\("meet_bots"\)[\s\S]*?\.eq\("id", subscription\.capture_id\)/);
-assert.match(backfill, /\.from\("meet_utterances"\)[\s\S]*?\.eq\("bot_id", capture\.bot_id\)/);
+assert.match(backfill, /readMeetUtterances\(accountScope.workspaceId, capture.bot_id\)/);
+assert.match(await read("lib/meet-transcript.ts"), /\.from\("meet_utterances"\)[\s\S]*?\.eq\("workspace_id", workspaceId\)\.eq\("bot_id", botId\)/);
 
 // Browser rooms, coaching sessions and summaries remain account-private. A
 // teammate is labelled separately so their speech is never assessed as the

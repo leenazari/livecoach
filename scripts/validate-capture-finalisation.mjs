@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
-import { captureAdmissionTimeouts, captureElapsedSeconds } from "../lib/call-capture-lifecycle.ts";
+import { captureAdmissionTimeouts, captureElapsedSeconds, transcriptWordCount } from "../lib/call-capture-lifecycle.ts";
 
 const start = Date.parse("2026-10-21T16:23:34Z");
 const stop = Date.parse("2026-10-21T16:28:38Z");
@@ -23,10 +23,10 @@ const compiled = ts.transpileModule(`${handler}\nresult.end = endAndSummarise;`,
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const ref = (current) => ({ current });
-function harness(text, providerEnd = stop) {
+function harness(text, providerEnd = stop, backfill = []) {
   const calls = [], statuses = [], values = {}, result = {};
   const context = {
-    result, Date, Promise, console, setTimeout,
+    result, Date, Promise, console, setTimeout, AbortSignal,
     useCallback: (fn) => fn,
     room: "private-test-call", manualRecap: false, recapText: "",
     linesRef: ref(text ? [{ text, role: "candidate", speaker: "Buyer" }] : []),
@@ -37,12 +37,16 @@ function harness(text, providerEnd = stop) {
     sonnetCallsRef: ref(0), linkedCompanyRef: ref(null), linkedWorkstreamRef: ref(null),
     knowledgeRef: ref(""), roleRef: ref(""), candidateRef: ref("Buyer"),
     callTypeRef: ref("general"), upcomingIdRef: ref(null), favouritesRef: ref([]), notesRef: ref(""),
-    lineSpeakerLabel: (line) => line.speaker, captureElapsedSeconds,
+    lineSpeakerLabel: (line) => line.speaker, captureElapsedSeconds, transcriptWordCount,
     estimateCost: (seconds) => ({ totalGBP: seconds / 3600 }),
     linkSession: () => {}, router: { push: () => { throw new Error("Unexpected redirect"); } },
     setStatus: (status) => statuses.push(status),
     fetch: async (url, init) => {
       calls.push({ url, body: init?.body ? JSON.parse(init.body) : null });
+      if (url.startsWith("/api/meet/backfill")) {
+        if (backfill instanceof Error) throw backfill;
+        return Response.json({ utterances: backfill });
+      }
       if (url === "/api/meet/stop") return Response.json({ ok: true });
       if (url === "/api/interview/session-end") return Response.json({ ok: true, summaryQueued: true });
       if (url.startsWith("/api/interview/summary-status")) return Response.json({ state: "ready", summary: { overview: "Saved" } });
@@ -63,6 +67,20 @@ assert.equal(empty.context.callEndedAtRef.current, stop, "Provider end time surv
 assert.match(empty.statuses.at(-1), /No usable transcript.*Retry.*Recap/);
 assert.equal(empty.calls.filter((call) => call.url.includes("session-end")).length, 0, "An empty admission cannot complete a meeting or incur summary cost");
 assert.equal(empty.context.endRequestedRef.current, false, "The user can still retry or supply their own recap");
+
+const late = harness("", stop, [{ speaker: "Jay", text: "We agreed to test the changes on Wednesday morning." }]);
+await Promise.all([late.end(), late.end()]);
+assert.equal(late.calls.filter(call => call.url === "/api/interview/session-end").length, 1);
+assert.match(late.values.SummaryTranscript, /^Jay: We agreed/);
+const partial = harness("This tab only received one early sentence.", stop, [
+  { speaker: "Jay", text: "This tab only received one early sentence. We also agreed to test the final change." },
+]);
+await partial.end();
+assert.match(partial.values.SummaryTranscript, /final change/);
+const blocked = harness("", stop, new Error("Interrupted"));
+await blocked.end();
+assert.match(blocked.statuses.at(-1), /Could not check the saved transcript/);
+assert.equal(blocked.context.endRequestedRef.current, false);
 
 const captured = harness("We discussed the trial, agreed next steps and will arrange a demo next week.");
 await captured.end();

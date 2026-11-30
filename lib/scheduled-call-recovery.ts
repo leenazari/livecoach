@@ -1,3 +1,4 @@
+import { transcriptWordCount } from "@/lib/call-capture-lifecycle";
 import "server-only";
 
 import { resolveRecordScope } from "@/lib/record-scope";
@@ -88,15 +89,14 @@ export async function recoverScheduledCallInputs(
       if (offset === 19000) throw new Error("Scheduled capture exceeds the safe recovery limit");
     }
     const transcript = lines.join("\n");
-    if (transcript.length < 500) continue;
-    const endedAt = session.ended_at && Date.parse(session.ended_at) >= Date.parse(last.created_at)
-      ? session.ended_at : capture.ended_at || last.created_at;
+    if (transcript.length < 30) continue;
+    const endedAt = [session.ended_at, capture.ended_at, last.created_at]
+      .filter(Boolean).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
     // A browser may have saved only the start of the call before closing.
     // Refresh that EXISTING snapshot from the complete verified capture, so
     // summary, download and Brain readers cannot favour a shorter copy. Do
     // not create a duplicate raw store for unattended sessions with none.
-    const wordCount = (value: string) => value.replace(/^[^:\n]{1,80}:\s*/gm, "").match(/\S+/g)?.length || 0;
-    const refreshSnapshot = !!session.transcript && wordCount(transcript) > wordCount(session.transcript);
+    const refreshSnapshot = !!session.transcript && transcriptWordCount(transcript) > transcriptWordCount(session.transcript);
     if (endedAt !== session.ended_at || refreshSnapshot) {
       let update = supabaseService.from("interview_sessions")
         .update({ ended_at: endedAt, ...(refreshSnapshot ? { transcript } : {}) })

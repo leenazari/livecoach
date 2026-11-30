@@ -1,3 +1,4 @@
+import { readSavedMeetTranscript } from "@/lib/meet-transcript";
 import { NextRequest, NextResponse } from "next/server";
 import { waitUntil } from "@vercel/functions";
 import { supabaseAdmin } from "@/lib/supabase";
@@ -30,7 +31,7 @@ export async function POST(req: NextRequest) {
     }
     const accountScope = await resolveRecordScope();
 
-    const { data: sess } = await supabaseAdmin
+    const { data: sess, error: sessionError } = await supabaseAdmin
       .from("interview_sessions")
       .select(
         "session_id, transcript, ended_at, role, competencies, candidate, call_type, company_id, workstream_id, upcoming_id"
@@ -39,13 +40,15 @@ export async function POST(req: NextRequest) {
       .eq("owner_id", accountScope.userId)
       .eq("session_id", sessionId)
       .maybeSingle();
+    if (sessionError) throw sessionError;
     if (!sess) {
       return NextResponse.json({ error: "call not found" }, { status: 404 });
     }
 
     const transcript =
-      typeof (sess as any).transcript === "string" ? (sess as any).transcript : "";
-    if (transcript.trim().length < 500) {
+      sess.transcript?.trim() ? sess.transcript :
+      await readSavedMeetTranscript(accountScope.workspaceId, accountScope.userId, sessionId);
+    if (transcript.trim().length < 30) {
       return NextResponse.json(
         { error: "there is not enough transcript to summarise" },
         { status: 422 }
@@ -63,7 +66,7 @@ export async function POST(req: NextRequest) {
       .order("created_at", { ascending: false })
       .limit(1).maybeSingle();
     if (existingError) throw existingError;
-    if (callSummaryIsCurrent(existing, sess)) {
+    if (callSummaryIsCurrent(existing, { ...sess, transcript })) {
       await supabaseAdmin
         .from("interview_sessions")
         .update({ summary_error: null })

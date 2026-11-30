@@ -19,3 +19,8 @@ export function captureElapsedSeconds(startedAt: number, endedAt: number | null,
   const until = endedAt !== null && Number.isFinite(endedAt) ? Math.min(endedAt, now) : now;
   return Math.max(0, (until - startedAt) / 1000);
 }
+
+export function transcriptWordCount(transcript: string) {
+  const speech = transcript.replace(/^[^:\n]{1,80}:[ \t]*/gm, "");
+  return speech.match(/\S+/g)?.length || 0;
+}

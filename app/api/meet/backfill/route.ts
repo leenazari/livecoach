@@ -2,6 +2,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { resolveRecordScope } from "@/lib/record-scope";
 import { supabaseService } from "@/lib/supabase";
+import { readMeetUtterances } from "@/lib/meet-transcript";
 import { validMeetSessionId } from "@/lib/transcriber";
 
 export const dynamic = "force-dynamic";
@@ -55,20 +56,10 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const { data, error } = await supabaseService
-    .from("meet_utterances")
-    .select("speaker, role, text, ts")
-    .eq("workspace_id", accountScope.workspaceId)
-    .eq("bot_id", capture.bot_id)
-    .order("created_at", { ascending: true })
-    .limit(2000);
-
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  try {
+    const utterances = await readMeetUtterances(accountScope.workspaceId, capture.bot_id);
+    return NextResponse.json({ utterances }, { headers: { "Cache-Control": "private, no-store" } });
+  } catch {
+    return NextResponse.json({ error: "The saved transcript could not be loaded. Reopen this call to try again." }, { status: 503 });
   }
-
-  return NextResponse.json(
-    { utterances: data || [] },
-    { headers: { "Cache-Control": "private, no-store" } }
-  );
 }
