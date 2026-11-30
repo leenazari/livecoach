@@ -11,7 +11,7 @@ import TaskComposer from "@/components/crm/TaskComposer";
 import MatrixRain from "@/components/MatrixRain";
 import { crmCompanyHref } from "@/lib/crm-navigation";
 
-type CallState = "scored" | "summarising" | "failed" | "unrecorded";
+type CallState = "scored" | "summarising" | "failed" | "unrecorded" | "recording";
 
 type Call = {
   id: string;
@@ -57,12 +57,13 @@ export default function CallsPage() {
   const [loading, setLoading] = useState(!cached);
   const [q, setQ] = useState("");
   const [assigningId, setAssigningId] = useState("");
+  const [readFailed, setReadFailed] = useState(false);
   const [retrying, setRetrying] = useState("");
 
   const load = () =>
     crmFetch<{ calls: Call[] }>("/api/crm/calls")
-      .then((d) => setCalls(d.calls || []))
-      .catch(() => {})
+      .then((d) => { setReadFailed(false); setCalls(d.calls || []); })
+      .catch(() => setReadFailed(true))
       .finally(() => setLoading(false));
 
   useEffect(() => {
@@ -71,7 +72,7 @@ export default function CallsPage() {
 
   // Poll gently while anything is still summarising so it fills in by itself.
   useEffect(() => {
-    if (!calls.some((c) => stateOf(c) === "summarising")) return;
+    if (!calls.some((c) => ["summarising", "recording"].includes(stateOf(c)))) return;
     const t = setInterval(load, 20000);
     return () => clearInterval(t);
   }, [calls]);
@@ -184,9 +185,14 @@ export default function CallsPage() {
         className="mb-4 w-full rounded-lg border border-edge bg-ink/40 px-3 py-2 font-mono text-[0.7rem] text-bone placeholder:text-muted focus:border-amber/50 focus:outline-none"
       />
 
+      {readFailed && (
+        <p role="status" className="mb-2 text-sm text-amber">Could not load the latest calls.{" "}
+          <button type="button" className="underline" onClick={load}>Refresh calls</button>
+        </p>
+      )}
       {loading ? (
         <MatrixRain size="panel" messages={["loading call history", "checking recent summaries"]} />
-      ) : shown.length === 0 ? (
+      ) : readFailed && !shown.length ? null : shown.length === 0 ? (
         <div className="rounded-xl border border-dashed border-edge p-8 text-center">
           <p className="font-mono text-[0.66rem] uppercase tracking-wider text-bone">
             No calls yet
@@ -246,7 +252,8 @@ export default function CallsPage() {
                 </span>
                 <span className="col-start-1 row-start-3 font-mono text-[0.62rem] text-muted sm:col-auto sm:row-auto">
                   {fmtDate(c.created_at)}
-                  {st === "summarising" && (
+                  {st === "recording" && <span className="ml-2 text-sage">transcript saving</span>}
+                {st === "summarising" && (
                     <span className="ml-1.5 text-sky/80">· summarising…</span>
                   )}
                   {st === "failed" && (

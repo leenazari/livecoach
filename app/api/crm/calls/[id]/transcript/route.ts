@@ -1,3 +1,4 @@
+import { readSavedMeetTranscript } from "@/lib/meet-transcript";
 import { NextResponse } from "next/server";
 import { requireRequestScope } from "@/lib/request-scope";
 import { supabaseAdmin, supabaseService } from "@/lib/supabase";
@@ -117,8 +118,8 @@ export async function GET(
         session = sharedSession;
       }
     }
-    const transcript =
-      typeof session?.transcript === "string" ? session.transcript : "";
+    const transcript = session?.transcript?.trim() ? session.transcript :
+      session && await readSavedMeetTranscript(account.workspaceId, account.userId, sessionId, sharedAccess?.capture.id);
     if (!session || !transcript.trim()) {
       return NextResponse.json(
         { error: "No transcript was saved for this call" },

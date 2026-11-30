@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import vm from "node:vm";
+import { transcriptWordCount } from "../lib/call-capture-lifecycle.ts";
 
 const require = createRequire(import.meta.url);
 const ts = require("typescript");
@@ -66,6 +67,7 @@ const module = { exports: {} };
 vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText, {
   exports: module.exports, module,
   require(name) {
+    if (name.endsWith("call-capture-lifecycle")) return { transcriptWordCount };
     if (name === "server-only") return {};
     if (name.endsWith("record-scope")) return { resolveRecordScope: async () => { if (deny) throw new Error("Inactive or unverified account"); return scope; } };
     if (name.endsWith("supabase")) return { supabaseService: db };

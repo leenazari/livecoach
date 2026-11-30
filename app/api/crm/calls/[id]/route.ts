@@ -1,3 +1,4 @@
+import { readSavedMeetTranscript } from "@/lib/meet-transcript";
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin, supabaseService } from "@/lib/supabase";
 import { requireRequestScope } from "@/lib/request-scope";
@@ -135,12 +136,14 @@ export async function GET(
             new Date(sess.started_at as string).getTime();
           if (ms > 0) durationSeconds = Math.round(ms / 1000);
         }
-        if (typeof sess.transcript === "string") {
-          transcriptChars = sess.transcript.length;
+        const transcript = sess.transcript?.trim() ? sess.transcript :
+          await readSavedMeetTranscript(scope.workspaceId, scope.userId, call.session_id, sharedAccess?.capture.id);
+        if (transcript) {
+          transcriptChars = transcript.length;
           // Participants = the distinct speaker labels at line starts
           // ("Name: ..."). Keeps it grounded in what was actually said.
           const names = new Set<string>();
-          for (const line of sess.transcript.split("\n")) {
+          for (const line of transcript.split("\n")) {
             const m = line.match(/^\s*([A-Za-z][\w .'-]{0,40}?):\s/);
             if (m) names.add(m[1].trim());
           }

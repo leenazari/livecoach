@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { supabaseAdmin, supabaseService } from "@/lib/supabase";
 import { isPrepEligibleCalendarEvent } from "@/lib/calendar-events";
 import { shouldShowUnrecordedScheduledCall } from "@/lib/call-list-recovery";
+import { crmBlockerPayload } from "@/lib/crm-blocker";
 import { requireRequestScope } from "@/lib/request-scope";
 
 export const runtime = "nodejs";
@@ -55,14 +56,7 @@ export async function GET() {
       )
     );
 
-    const [
-      { data: companies },
-      { data: calls },
-      { data: sessions },
-      { data: ups },
-      { data: sharedCalls },
-      { data: sharedSessions },
-    ] = await Promise.all([
+    const results = await Promise.all([
       supabaseAdmin.from("companies").select("id, name"),
       supabaseAdmin
         .from("interview_summaries")
@@ -89,7 +83,7 @@ export async function GET() {
             .eq("workspace_id", account.workspaceId)
             .in("session_id", sharedSessionIds)
             .limit(500)
-        : Promise.resolve({ data: [] }),
+        : Promise.resolve({ data: [], error: null }),
       sharedSessionIds.length
         ? supabaseService
             .from("interview_sessions")
@@ -100,8 +94,18 @@ export async function GET() {
             .in("session_id", sharedSessionIds)
             .gte("created_at", windowIso)
             .limit(500)
-        : Promise.resolve({ data: [] }),
+        : Promise.resolve({ data: [], error: null }),
     ]);
+    const failedRead = results.find(result => result.error);
+    if (failedRead) throw failedRead.error;
+    const [
+      { data: companies },
+      { data: calls },
+      { data: sessions },
+      { data: ups },
+      { data: sharedCalls },
+      { data: sharedSessions },
+    ] = results;
     const callIds = new Set((calls || []).map((row: any) => row.id));
     const allCalls = [
       ...(calls || []),
@@ -148,7 +152,7 @@ export async function GET() {
       cost: number | string | null;
       ref: string | null;
       scored: boolean;
-      state: "scored" | "summarising" | "failed" | "unrecorded";
+      state: "scored" | "summarising" | "failed" | "unrecorded" | "recording";
       session_id: string | null;
       upcoming_id: string | null;
       attempts: number;
@@ -168,6 +172,25 @@ export async function GET() {
         )
         .map((session: any) => session.session_id)
     );
+
+    const visibleIds = Array.from(new Set<string>([
+      ...allSessions.map(row => row.session_id), ...allCalls.map(row => row.session_id),
+    ].filter(Boolean)));
+    const { data: recorded, error: recordedError } = visibleIds.length
+      ? await supabaseService.rpc("recorded_call_sessions", {
+          p_workspace: account.workspaceId, p_viewer: account.userId, p_sessions: visibleIds,
+        })
+      : { data: [], error: null };
+    if (recordedError) throw recordedError;
+    const lastSpeech = new Map<string, string>();
+    const captureByRoom = new Map<string, string>();
+    const endedRooms = new Set<string>();
+    for (const row of recorded || []) {
+      lastSpeech.set(row.session_id, row.last_speech_at);
+      captureByRoom.set(row.session_id, row.capture_id);
+      if (row.ended_at) endedRooms.add(row.session_id);
+      transcriptSessionIds.add(row.session_id);
+    }
 
     // 1. SCORECARDS.
     const scored: Item[] = allCalls.map((c: any) => ({
@@ -210,13 +233,15 @@ export async function GET() {
       .filter((s: any) => {
         if (!s.session_id || summarySessionIds.has(s.session_id)) return false;
         const t = typeof s.transcript === "string" ? s.transcript.trim() : "";
-        if (t.length < 500) return false; // mic tests and stubs are not calls
+        if (t.length < 500 && !lastSpeech.has(s.session_id)) return false; // mic tests and stubs are not calls
         return true;
       })
       .map((s: any) => {
         const attempts = Number(s.summary_attempts || 0);
-        const stillLive = !s.ended_at && now - lastActivity(s) < QUIET_MS;
-        const state: Item["state"] =
+        const speechAt = lastSpeech.get(s.session_id);
+        const stillLive = !s.ended_at && !endedRooms.has(s.session_id) &&
+          now - (speechAt ? Date.parse(speechAt) : lastActivity(s)) < QUIET_MS;
+        const state: Item["state"] = stillLive && speechAt ? "recording" :
           !stillLive && (s.summary_error || attempts >= 3)
             ? "failed"
             : "summarising";
@@ -229,7 +254,7 @@ export async function GET() {
               ? s.company_id
               : null,
           company: nameOf(s.company_id || null),
-          created_at: s.ended_at || s.created_at,
+          created_at: s.ended_at || lastSpeech.get(s.session_id) || s.created_at,
           cost: s.total_cost ?? null,
           ref: null,
           scored: false,
@@ -256,7 +281,7 @@ export async function GET() {
           ? (s as any).transcript.trim()
           : "";
       if (
-        transcript.length >= 500 ||
+        transcript.length >= 500 || lastSpeech.has(s.session_id) ||
         summarySessionIds.has((s as any).session_id)
       ) {
         coveredUpcoming.add(upcomingId);
@@ -311,7 +336,19 @@ export async function GET() {
         sharedCall: false,
       }));
 
+    // Calendar reservations created before occurrence-specific rooms can
+    // produce two private room IDs for the same physical recording. Display
+    // the ready recap first and keep both underlying records intact.
+    const seenCaptures = new Set<string>();
     const items = [...scored, ...captured, ...unrecorded]
+      .filter(item => {
+        const capture = item.session_id && ownedSessionIds.has(item.session_id)
+          ? captureByRoom.get(item.session_id) : null;
+        if (!capture) return true;
+        if (seenCaptures.has(capture)) return false;
+        seenCaptures.add(capture);
+        return true;
+      })
       .filter((c) => c.created_at)
       .sort((a, b) =>
         a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0
@@ -331,7 +368,12 @@ export async function GET() {
     );
   } catch (err: any) {
     return NextResponse.json(
-      { error: err?.message || "failed to load calls" },
+      crmBlockerPayload({
+        code: "call_history_read_failed",
+        title: "Call history could not be loaded",
+        reason: "LiveCoach could not verify the latest call records",
+        nextAction: "Refresh Recent Calls to check your saved transcripts and recaps",
+      }),
       { status: 500 }
     );
   }

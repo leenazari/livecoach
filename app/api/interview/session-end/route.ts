@@ -1,3 +1,4 @@
+import { transcriptWordCount } from "@/lib/call-capture-lifecycle";
 import { NextRequest, NextResponse } from "next/server";
 import { waitUntil } from "@vercel/functions";
 import { resolveRecordScope } from "@/lib/record-scope";
@@ -77,13 +78,25 @@ async function postSummaryFollowups(
 export async function POST(req: NextRequest) {
   try {
     const accountScope = await resolveRecordScope();
-    const { sessionId, transcript, totalCost, upcomingId, summaryRequest } =
+    const { sessionId, transcript: submittedTranscript, totalCost, upcomingId, summaryRequest } =
       await req.json();
     if (!validMeetSessionId(sessionId)) {
       return NextResponse.json({ ok: false, skipped: "no sessionId" });
     }
 
-    const patch: Record<string, any> = { ended_at: new Date().toISOString() };
+    const { data: previous, error: readError } = await supabaseAdmin
+      .from("interview_sessions").select("transcript,updated_at,ended_at")
+      .eq("workspace_id", accountScope.workspaceId).eq("owner_id", accountScope.userId)
+      .eq("session_id", sessionId).maybeSingle();
+    if (readError) throw readError;
+    if (!previous) return NextResponse.json({ ok: false, error: "The call record could not be found. Check Recent Calls." }, { status: 404 });
+
+    let transcript = typeof submittedTranscript === "string" ? submittedTranscript : "";
+    // A stale browser tab must never shorten a transcript already on disk.
+    if (!summaryRequest?.manualRecap && previous.transcript) {
+      if (transcriptWordCount(previous.transcript) >= transcriptWordCount(transcript)) transcript = previous.transcript;
+    }
+    const patch: Record<string, any> = { ended_at: previous.ended_at || new Date().toISOString() };
     if (typeof transcript === "string" && transcript.trim()) {
       patch.transcript = transcript;
     }
@@ -94,13 +107,16 @@ export async function POST(req: NextRequest) {
       patch.upcoming_id = upcomingId;
     }
 
-    const { error } = await supabaseAdmin
+    let save = supabaseAdmin
       .from("interview_sessions")
       .update(patch)
       .eq("workspace_id", accountScope.workspaceId)
       .eq("owner_id", accountScope.userId)
       .eq("session_id", sessionId);
+    save = previous.updated_at ? save.eq("updated_at", previous.updated_at) : save.is("updated_at", null);
+    const { data: saved, error } = await save.select("session_id").maybeSingle();
     if (error) throw error;
+    if (!saved) return NextResponse.json({ ok: false, error: "The call changed while saving. Check its latest transcript in Recent Calls." }, { status: 409 });
 
     await supabaseService
       .from("meet_stream_tokens")
@@ -214,8 +230,8 @@ export async function POST(req: NextRequest) {
   } catch (err: any) {
     // Non-fatal: the scorecard (interview_summaries) is the primary record.
     return NextResponse.json(
-      { ok: false, error: err?.message || "session-end failed" },
-      { status: 200 }
+      { ok: false, error: "Could not confirm the call was saved. Check Recent Calls for the transcript and recap." },
+      { status: 503 }
     );
   }
 }

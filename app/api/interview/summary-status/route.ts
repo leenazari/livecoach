@@ -18,7 +18,7 @@ export async function GET(req: NextRequest) {
       await Promise.all([
         supabaseAdmin
           .from("interview_summaries")
-          .select("summary,created_at")
+          .select("id,summary,created_at")
           .eq("workspace_id", accountScope.workspaceId)
           .eq("owner_id", accountScope.userId)
           .eq("session_id", sessionId)
@@ -37,7 +37,7 @@ export async function GET(req: NextRequest) {
     if (sessionError) throw sessionError;
     if (summary?.summary && callSummaryIsCurrent(summary, session)) {
       return NextResponse.json(
-        { state: "ready", summary: summary.summary },
+        { state: "ready", summaryId: summary.id, summary: summary.summary },
         { headers: { "Cache-Control": "private, no-store" } }
       );
     }
@@ -47,6 +47,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       {
         state: session.summary_error ? "retrying" : "processing",
+        hasTranscript: Boolean(session.transcript?.trim()),
         attempts: Number(session.summary_attempts || 0),
         error: session.summary_error || null,
         lastTryAt: session.summary_last_try || null,
