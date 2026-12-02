@@ -3908,7 +3908,12 @@ export default function CallPage() {
                       loading context
                     </span>
                   ) : (
-                    <VoiceNoteButton onText={appendBrief} />
+                    <VoiceNoteButton
+                      onText={appendBrief}
+                      label="intent"
+                      stopKey={`${room}:${callLive}:${ended}`}
+                      disabled={prepping || ended}
+                    />
                   )}
                 </span>
               </div>
@@ -4056,6 +4061,9 @@ export default function CallPage() {
                       </span>
                     )}
                     <VoiceNoteButton
+                      label="email context"
+                      stopKey={`${room}:${callLive}:${ended}`}
+                      disabled={prepping || ended}
                       onText={(t) => {
                         emailEditedRef.current = true;
                         setClientEmailCtx((p) =>
