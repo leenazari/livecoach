@@ -4,6 +4,7 @@ import { resolveRecordScope } from "@/lib/record-scope";
 import { loadAssignedClientAccess } from "@/lib/assigned-client-access";
 import { loadHostIdentityForUser } from "@/lib/speakers";
 import { buildStrategicCoachingTranscript } from "@/lib/coaching-transcript";
+import { readSavedMeetTranscript } from "@/lib/meet-transcript";
 import { openai, OPENAI_MODEL_PRO } from "@/lib/openai";
 import { logModelUsage } from "@/lib/usage";
 import { upsertTasks, fingerprintTask } from "@/lib/tasks";
@@ -99,7 +100,13 @@ export async function prepareCallActions(
       ]);
       if (session.error) throw session.error;
       if (script.error) throw script.error;
-      const transcript = String(session.data?.transcript || "");
+      if (!session.data) throw new Error("Call session unavailable");
+      // An unattended call keeps its speech in the canonical capture. Reuse
+      // that exact owner-scoped subscription, never a company/name match or a
+      // duplicated session transcript. Checkpointed plans still skip this read.
+      const transcript = session.data.transcript?.trim()
+        ? String(session.data.transcript)
+        : await readSavedMeetTranscript(scope.workspaceId, scope.userId, call.session_id);
       if (transcript.trim().length < 30) throw new Error("No saved transcript");
       const { privateNotes: _privateNotes, ...preparation } =
         script.data?.prep || {};
