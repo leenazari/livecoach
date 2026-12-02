@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { resolveRecordScope } from "@/lib/record-scope";
-import { supabaseAdmin } from "@/lib/supabase";
+import { supabaseAdmin, supabaseService } from "@/lib/supabase";
 import { callSummaryIsCurrent } from "@/lib/call-summary-freshness";
+import { callProcessingStatus } from "@/lib/call-processing-status";
+import { crmBlockerPayload } from "@/lib/crm-blocker";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -44,20 +46,50 @@ export async function GET(req: NextRequest) {
     if (!session) {
       return NextResponse.json({ error: "call not found" }, { status: 404 });
     }
+    // An unattended call is stored in the canonical capture, not necessarily
+    // in session.transcript. Read only metadata, through this user's exact
+    // subscription. No provider request, transcript copy or AI work on a poll.
+    const { data: subscription, error: subscriptionError } = await supabaseAdmin
+      .from("meet_capture_subscribers").select("capture_id")
+      .eq("workspace_id", accountScope.workspaceId).eq("owner_id", accountScope.userId)
+      .eq("session_id", sessionId).maybeSingle();
+    if (subscriptionError) throw subscriptionError;
+    let captureEndedAt: string | null = null;
+    let lastTranscriptAt: string | null = null;
+    if (subscription?.capture_id) {
+      const { data: capture, error: captureError } = await supabaseService.from("meet_bots")
+        .select("bot_id,status,ended_at").eq("workspace_id", accountScope.workspaceId)
+        .eq("id", subscription.capture_id).maybeSingle();
+      if (captureError) throw captureError;
+      if (!capture) throw new Error("Capture missing for subscription");
+      if (capture.status === "left") captureEndedAt = capture.ended_at;
+      const { data: speech, error: speechError } = await supabaseService.from("meet_utterances")
+        .select("created_at").eq("workspace_id", accountScope.workspaceId)
+        .eq("bot_id", capture.bot_id).order("created_at", { ascending: false }).limit(1).maybeSingle();
+      if (speechError) throw speechError;
+      lastTranscriptAt = speech?.created_at || null;
+    }
+    const progress = callProcessingStatus({
+      hasTranscript: Boolean(session.transcript?.trim()) || !!lastTranscriptAt,
+      endedAt: session.ended_at || captureEndedAt,
+      lastTranscriptAt, attempts: session.summary_attempts,
+      lastTryAt: session.summary_last_try, failed: !!session.summary_error,
+    });
     return NextResponse.json(
       {
         state: session.summary_error ? "retrying" : "processing",
-        hasTranscript: Boolean(session.transcript?.trim()),
+        ...progress,
         attempts: Number(session.summary_attempts || 0),
-        error: session.summary_error || null,
+        error: session.summary_error ? "The summary did not finish. Automatic recovery is scheduled." : null,
         lastTryAt: session.summary_last_try || null,
       },
       { headers: { "Cache-Control": "private, no-store" } }
     );
-  } catch (error: any) {
+  } catch {
     return NextResponse.json(
-      { error: error?.message || "could not read summary status" },
-      { status: 500 }
+      crmBlockerPayload({ code: "call_status_unavailable", title: "Call status could not be checked",
+        reason: "LiveCoach could not read the saved recording and summary status", nextAction: "Use Check again to read the latest status. Do not start another call", responsible: "system" }),
+      { status: 503, headers: { "Cache-Control": "private, no-store" } }
     );
   }
 }

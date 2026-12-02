@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
 import { refreshCallPrepContext } from "@/lib/call-prep-refresh";
 import PreCallBrief from "@/components/PreCallBrief";
+import CallProcessingStatus from "@/components/CallProcessingStatus";
 import MeetingLeadPicker, { type MeetingLeadState } from "@/components/MeetingLeadPicker";
 import MeetingLaunchLink from "@/components/MeetingLaunchLink";
 import { foldDictationEvent } from "@/lib/dictation";
@@ -60,7 +61,7 @@ const SortableFocusList = dynamic(
 );
 const PostCallSummary = dynamic(
   () => import("@/components/PostCallSummary"),
-  { ssr: false }
+  { ssr: false, loading: () => <p role="status" className="fixed inset-0 z-[70] flex items-center justify-center bg-ink p-8 text-bone">Your summary is ready. Opening the call report…</p> }
 );
 
 type Line = { role: string; text: string; speaker?: string };
@@ -1324,15 +1325,20 @@ export default function CallPage() {
           }
           const occurrenceRoom = scheduledCallSessionId(upcoming, call.scheduled_at);
           if (!occurrenceRoom) throw new Error("This meeting's scheduled time could not be verified. Reopen it from your calls list.");
-          if (call.completed_at) {
-            const response = await fetch(`/api/interview/summary-status?sessionId=${encodeURIComponent(occurrenceRoom)}`, { cache: "no-store" });
-            const result = response.ok ? await response.json() : null;
+          // Completion can lag behind a provider-ended unattended call. Check
+          // its own saved status before doing any new email/AI preparation.
+          if (Date.parse(call.scheduled_at) <= Date.now() || call.completed_at) {
+            const result = await fetch(`/api/interview/summary-status?sessionId=${encodeURIComponent(occurrenceRoom)}`, {
+              cache: "no-store", signal: AbortSignal.timeout(10000),
+            }).then(response => response.ok ? response.json() : null).catch(() => null);
             if (result?.state === "ready" && result.summaryId) {
               router.replace(`/crm/calls/${encodeURIComponent(result.summaryId)}`);
               return;
             }
-            if (result?.hasTranscript || result?.attempts > 0) {
-              router.replace("/crm/calls");
+            if (["finalising", "summarising", "retrying", "empty"].includes(result?.phase) ||
+                (result?.phase === "attention" && (result?.endedAt || result?.attempts > 0)) ||
+                (call.completed_at && (result?.hasTranscript || result?.attempts > 0))) {
+              router.replace(`/crm/calls/processing?sessionId=${encodeURIComponent(occurrenceRoom)}`);
               return;
             }
           }
@@ -2659,6 +2665,11 @@ export default function CallPage() {
       return;
     }
     const providerEnd = Date.parse(state.endedAt || "");
+    // Returning after the meeting is not a new live call. Show the durable
+    // processing view while the existing recovery job finishes its recap.
+    if (!callLiveRef.current) {
+      router.replace(`/crm/calls/processing?sessionId=${encodeURIComponent(sessionId)}`);
+    }
     callEndedAtRef.current = Number.isFinite(providerEnd) ? Math.min(providerEnd, Date.now()) : Date.now();
     callLiveRef.current = false;
     setCallLive(false);
@@ -2667,7 +2678,7 @@ export default function CallPage() {
       deepgramStreams: 0, transport: "recall", aiUsd: aiUsdRef.current,
     }));
     setStatus(state.message);
-  }, [room]);
+  }, [room, router]);
 
   // Manual starts open the actual meeting and LiveCoach together. Keeping
   // window.open in this click handler is essential because browsers block
@@ -3544,6 +3555,10 @@ export default function CallPage() {
           )}
         </div>
       </header>
+
+      {upcomingId && callEntryState === "loading" && <p role="status" className="my-5 rounded-2xl border border-amber/40 bg-panel p-5 text-bone">Opening your call. Checking its saved recording and summary…</p>}
+      {upcomingId && callEntryState === "ready" && !callLive && !ended && !summarising && !summary &&
+        <CallProcessingStatus key={room} sessionId={room} hideAwaiting onReady={id => router.replace(`/crm/calls/${encodeURIComponent(id)}`)} />}
 
       {!cueFull && productScriptPanel(callLive)}
 

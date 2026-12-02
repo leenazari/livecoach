@@ -28,8 +28,7 @@ const stateOf = (c: Call): CallState =>
 // A scored call opens its scorecard. A call that happened but was never
 // recorded opens the quick "log a call" recap for that client (with the client
 // pre-filled where we know it). A captured call still summarising, or one whose
-// summary failed, has no scorecard page yet, so it stays put and shows its own
-// state and a retry instead of leading nowhere.
+// summary failed, opens its read-only progress page until the recap is ready.
 const hrefFor = (c: Call): string | null => {
   const s = stateOf(c);
   if (s === "scored") return `/crm/calls/${c.id}`;
@@ -41,7 +40,7 @@ const hrefFor = (c: Call): string | null => {
           )}`
         : ""
     }`;
-  return null;
+  return c.session_id && !c.sharedCall ? `/crm/calls/processing?sessionId=${encodeURIComponent(c.session_id)}` : null;
 };
 
 // Recent calls on the dashboard, so a call is never lost.

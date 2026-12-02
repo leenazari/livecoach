@@ -27,6 +27,7 @@ type Call = {
   session_id?: string | null;
   error?: string | null;
   hasTranscript?: boolean;
+  sharedCall?: boolean;
 };
 
 const stateOf = (c: Call): CallState =>
@@ -34,8 +35,7 @@ const stateOf = (c: Call): CallState =>
 
 // Scored call -> its scorecard. A call that happened but was never recorded ->
 // the quick "log a call" recap for that client. A captured call that is still
-// summarising, or whose summary failed, has no page yet, so it stays in the
-// list showing its state and a retry rather than leading nowhere.
+// summarising, or whose summary failed, opens its read-only progress page.
 const hrefFor = (c: Call): string | null => {
   const s = stateOf(c);
   if (s === "scored") return `/crm/calls/${c.id}`;
@@ -47,7 +47,7 @@ const hrefFor = (c: Call): string | null => {
           )}`
         : ""
     }`;
-  return null;
+  return c.session_id && !c.sharedCall ? `/crm/calls/processing?sessionId=${encodeURIComponent(c.session_id)}` : null;
 };
 
 export default function CallsPage() {
@@ -293,7 +293,7 @@ export default function CallsPage() {
                         href={href}
                         className="rounded-full border border-edge px-3 py-1 font-mono text-[0.56rem] uppercase tracking-wider text-muted transition hover:border-amber/50 hover:text-amber"
                       >
-                        {st === "unrecorded" ? "log ↗" : "view ↗"}
+                        {st === "unrecorded" ? "log ↗" : st === "scored" ? "view ↗" : "view status ↗"}
                       </Link>
                     ) : (
                       <span className="self-center font-mono text-[0.56rem] uppercase tracking-wider text-muted">
