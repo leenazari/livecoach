@@ -186,6 +186,7 @@ let scope = {
   modelCalls = 0,
   taskFailure = false,
   draftFailure = false,
+  captureReadFailure = false,
   modelGate = null;
 const rows = {
   interview_summaries: [
@@ -213,6 +214,9 @@ const rows = {
   call_script_plans: [],
   tasks: [],
   follow_ups: [],
+  meet_capture_subscribers: [],
+  meet_bots: [],
+  meet_utterances: [],
 };
 const db = {
   from(table) {
@@ -246,6 +250,9 @@ const db = {
       limit() {
         return q;
       },
+      range() {
+        return q;
+      },
       update(v) {
         action = "update";
         payload = v;
@@ -268,6 +275,7 @@ const db = {
       },
     };
     async function run(single) {
+      if (captureReadFailure && table === "meet_utterances") return { data: null, error: { message: "Capture read unavailable" } };
       let found = (rows[table] || []).filter((r) => filters.every((f) => f(r)));
       if (action === "update")
         found.forEach((r) => Object.assign(r, plain(payload)));
@@ -312,6 +320,7 @@ const common = {
   "@/lib/text": { capitaliseSentenceStarts: (s) => s },
 };
 const taskLib = compile("lib/tasks.ts", common);
+const savedTranscriptLib = compile("lib/meet-transcript.ts", common);
 const preparation = compile("lib/call-action-preparation.ts", {
   ...common,
   "@/lib/assigned-client-access": {
@@ -319,6 +328,7 @@ const preparation = compile("lib/call-action-preparation.ts", {
   },
   "@/lib/speakers": { loadHostIdentityForUser: async () => ({ name: "Cam" }) },
   "@/lib/coaching-transcript": transcriptLib,
+  "@/lib/meet-transcript": savedTranscriptLib,
   "@/lib/call-action-plan": planLib,
   "@/lib/tasks": taskLib,
   "@/lib/usage": { logModelUsage: async () => {} },
@@ -417,6 +427,41 @@ second.post_call_preparation_state = null;
 second.post_call_package = null;
 await preparation.prepareCallActions(second.id);
 assert.equal(modelCalls, 2, "Historic calls are opt-in");
+
+// Unattended calls have canonical speech, not a second transcript in sessions.
+// Exercise the real saved-transcript reader and the preparation checkpoint.
+const unattended = { ...plain(second), id: "unattended-call", session_id: "lc-unattended", post_call_preparation_state: "pending", post_call_preparation_attempts: 0, post_call_preparation_lease: null };
+rows.interview_summaries.push(unattended);
+rows.interview_sessions.push({ ...rows.interview_sessions[0], session_id: unattended.session_id, transcript: null });
+rows.meet_capture_subscribers.push({ workspace_id: workspace, owner_id: cam, session_id: unattended.session_id, capture_id: "own-capture" });
+rows.meet_bots.push({ id: "own-capture", workspace_id: workspace, bot_id: "own-bot" });
+rows.meet_utterances.push(...transcript.split("\n").map((line, i) => ({ id: i, workspace_id: workspace, bot_id: "own-bot", speaker: line.split(": ")[0], text: line.slice(line.indexOf(": ") + 2) })));
+captureReadFailure = true;
+await preparation.prepareCallActions(unattended.id);
+assert.equal(unattended.post_call_preparation_state, "error");
+assert.equal(modelCalls, 2, "Failed canonical reads must not generate a speculative action pack");
+captureReadFailure = false;
+await preparation.prepareCallActions(unattended.id, { manual: true });
+assert.equal(unattended.post_call_preparation_state, "ready");
+assert.equal(modelCalls, 3);
+assert.equal(unattended.post_call_package.actionPreparation.actions.length, 2);
+assert.equal(rows.interview_sessions.at(-1).transcript, null, "No duplicate raw transcript is stored");
+const tasksAfterCapture = rows.tasks.length;
+await preparation.prepareCallActions(unattended.id);
+assert.equal(modelCalls, 3, "Reopening the same completed call does not regenerate actions");
+assert.equal(rows.tasks.length, tasksAfterCapture);
+const orphan = { ...plain(unattended), id: "unsubscribed-call", session_id: "lc-unsubscribed", post_call_package: null, post_call_preparation_state: "pending", post_call_preparation_attempts: 0, post_call_preparation_lease: null };
+rows.interview_summaries.push(orphan);
+rows.interview_sessions.push({ ...rows.interview_sessions[0], session_id: orphan.session_id, transcript: null });
+rows.meet_capture_subscribers.push({ workspace_id: workspace, owner_id: sharon, session_id: orphan.session_id, capture_id: "own-capture" });
+rows.meet_capture_subscribers.push({ workspace_id: "other", owner_id: cam, session_id: orphan.session_id, capture_id: "own-capture" });
+await preparation.prepareCallActions(orphan.id);
+assert.equal(orphan.post_call_preparation_state, "error");
+assert.equal(modelCalls, 3, "Another owner or workspace subscription cannot supply this call's action evidence");
+scope = { ...scope, userId: sharon };
+await assert.rejects(preparation.prepareCallActions(unattended.id), /unavailable/);
+assert.equal(modelCalls, 3);
+scope = { ...scope, userId: cam };
 
 const access = compile("lib/assigned-client-access.ts", {
   "@/lib/supabase": {
