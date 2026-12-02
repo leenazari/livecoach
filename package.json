@@ -6,6 +6,7 @@
     "node": "22.x"
   },
   "scripts": {
+    "validate:voice-note-lifecycle": "node scripts/validate-voice-note-lifecycle.mjs",
     "validate:call-processing": "node scripts/validate-call-processing.mjs",
     "validate:call-summary-freshness": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/validate-call-summary-freshness.mjs",
     "validate:lead-workspace": "node scripts/validate-lead-workspace.mjs",
