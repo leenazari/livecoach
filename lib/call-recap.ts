@@ -126,6 +126,8 @@ export function callRecapReviewMessage(code: string) {
     PRIVACY: "The privacy check could not approve the recap for forwarding.",
     COVERAGE: "The recap did not account for all the requests in this call and needs a completeness review.",
     TOP_REQUESTS: "The top requests could not be matched safely to the approved action list.",
+    RECAP_SOURCE_NOT_READY: "The saved transcript is not available for this call yet.",
+    RECAP_SOURCE_READ_FAILED: "The saved transcript could not be read for verification.",
   };
   return `${reasons[code.replace("RECAP_REVIEW_REQUIRED_", "")] || "The recap needs a privacy or accuracy review."} Nothing was emailed. Your transcript and call summary are still saved.`;
 }
