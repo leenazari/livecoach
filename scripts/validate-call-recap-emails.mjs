@@ -200,16 +200,18 @@ function reset() {
     interview_summaries: [{ id: callId, session_id: "s1", workspace_id: workspace, owner_id: lee, created_at: "2026-11-23T16:15:00.000Z", summary: { private: "PRIVATE_NEGOTIATION_LIMIT" } }],
     interview_sessions: [{ session_id: "s1", workspace_id: workspace, owner_id: lee, transcript, started_at: "2026-11-23T15:15:00Z", ended_at: "2026-11-23T16:15:00Z", created_at: "2026-11-23T15:00:00Z", brief: "PRIVATE_PREP" }],
     call_recap_emails: [{ id: "receipt", call_id: callId, session_id: "s1", workspace_id: workspace, owner_id: lee, status: "queued", attempts: 0, lease_until: null, created_at: "2026-11-23T16:16:00Z" }],
+    meet_capture_subscribers: [], meet_bots: [], meet_utterances: [],
   };
   sent = []; modelCalls = 0; gate = null; hold = false; sendFailure = false; failSentSave = false; failRead = null; providerHook = null; modelResponse = null; missingCoverage = false;
 }
 const db = { from(table) {
-  let filters = [], orders = [], limit = Infinity, action = "read", payload, single = false;
+  let filters = [], orders = [], limit = Infinity, offset = 0, action = "read", payload, single = false;
   const q = {
     select() { return q; }, eq(k, v) { filters.push(r => r[k] === v); return q; },
     in(k, v) { filters.push(r => v.includes(r[k])); return q; },
     gte(k, v) { filters.push(r => r[k] >= v); return q; },
     order(k, o) { orders.push([k, o?.ascending !== false]); return q; }, limit(v) { limit = v; return q; },
+    range(from, to) { offset = from; limit = to - from + 1; return q; },
     or(expr) {
       if (expr.startsWith("lease_until")) { const cutoff = expr.split(".lte.")[1]; filters.push(r => !r.lease_until || r.lease_until <= cutoff); }
       else { const m = expr.match(/created_at.gt.([^,]+),and\(created_at.eq.[^,]+,id.gt.([^\)]+)\)/); assert.ok(m); filters.push(r => r.created_at > m[1] || r.created_at === m[1] && r.id > m[2]); }
@@ -222,7 +224,7 @@ const db = { from(table) {
       if (failRead === table && action === "read") return { data: null, error: new Error("read unavailable") };
       let matched = rows[table].filter(r => filters.every(f => f(r)));
       for (const [k, asc] of [...orders].reverse()) matched.sort((a,b) => (a[k] < b[k] ? -1 : a[k] > b[k] ? 1 : 0) * (asc ? 1 : -1));
-      matched = matched.slice(0, limit);
+      matched = matched.slice(offset, offset + limit);
       if (action === "update") {
         if (failSentSave && payload.status === "sent") return { data: null, error: new Error("write lost") };
         matched.forEach(r => Object.assign(r, plain(payload)));
@@ -237,6 +239,7 @@ const db = { from(table) {
 } };
 const deps = {
   "@/lib/supabase": { supabaseService: db },
+  "@/lib/meet-transcript": compile("lib/meet-transcript.ts", { "@/lib/supabase": { supabaseService: db } }),
   "@/lib/record-scope": { resolveRecordScope: async () => ({ ...scope }) },
   "@/lib/app-config": { setAppConfigValue: async p => {
     let r = rows.app_config.find(r => r.key === p.key && r.owner_id === scope.userId && r.workspace_id === scope.workspaceId);
@@ -274,6 +277,51 @@ assert.equal(rows.call_recap_emails[0].status, "sent"); assert.equal(modelCalls,
 await worker.processCallRecapEmail("receipt"); assert.equal(sent.length, 1); assert.equal(modelCalls, 2);
 await worker.discoverCallRecapEmails(); await worker.discoverCallRecapEmails();
 assert.equal(rows.call_recap_emails.length, 1, "Discovery never duplicates a canonical session");
+function unattended() {
+  rows.interview_sessions[0].transcript = null;
+  rows.meet_capture_subscribers.push({ workspace_id: workspace, owner_id: lee, session_id: "s1", capture_id: "capture" });
+  rows.meet_bots.push({ id: "capture", workspace_id: workspace, bot_id: "bot" });
+  rows.meet_utterances = transcript.split("\n").map((line, i) => {
+    const split = line.indexOf(": ");
+    return { id: String(i).padStart(4, "0"), workspace_id: workspace, bot_id: "bot", speaker: line.slice(0, split), text: line.slice(split + 2), created_at: "2026-11-23T16:00:00Z" };
+  });
+}
+reset(); unattended();
+await worker.processCallRecapEmail("receipt");
+assert.equal(sent.length, 1, "An unattended recording can generate the same verified personal recap");
+assert.equal(sent[0].to, "lee@example.test"); assert.equal(modelCalls, 2);
+assert.equal(rows.interview_sessions[0].transcript, null, "No duplicated canonical transcript");
+assert.equal(rows.call_recap_emails[0].status, "sent");
+await worker.processCallRecapEmail("receipt");
+assert.equal(sent.length, 1); assert.equal(modelCalls, 2, "Completed unattended receipts never replay");
+for (const table of ["meet_capture_subscribers", "meet_bots", "meet_utterances"]) {
+  reset(); unattended(); failRead = table;
+  await worker.processCallRecapEmail("receipt");
+  assert.equal(sent.length, 0); assert.equal(modelCalls, 0);
+  assert.equal(rows.call_recap_emails[0].status, "queued", `${table} failures fail closed and retry safely`);
+}
+for (const field of ["owner_id", "workspace_id", "session_id"]) {
+  reset(); unattended(); rows.meet_capture_subscribers[0][field] = "not-this-call";
+  await worker.processCallRecapEmail("receipt");
+  assert.equal(sent.length, 0); assert.equal(modelCalls, 0, `A different ${field} cannot supply speech`);
+}
+for (const table of ["meet_bots", "meet_utterances"]) {
+  reset(); unattended(); rows[table].forEach(r => { r.workspace_id = "another-workspace"; });
+  await worker.processCallRecapEmail("receipt");
+  assert.equal(sent.length, 0); assert.equal(modelCalls, 0, `${table} stays workspace-scoped`);
+}
+reset(); rows.interview_sessions[0].transcript = null;
+rows.call_recap_emails[0].attempts = 2;
+await worker.processCallRecapEmail("receipt");
+assert.equal(sent.length, 0); assert.equal(modelCalls, 0);
+assert.match(rows.call_recap_emails[0].last_error, /transcript is not available/);
+assert.doesNotMatch(rows.call_recap_emails[0].last_error, /too long/);
+reset(); unattended(); failRead = "meet_utterances"; rows.call_recap_emails[0].attempts = 2;
+await worker.processCallRecapEmail("receipt");
+assert.match(rows.call_recap_emails[0].last_error, /could not be read/);
+reset(); rows.interview_sessions[0].transcript = "x".repeat(180001);
+await worker.processCallRecapEmail("receipt");
+assert.equal(sent.length, 0); assert.equal(modelCalls, 0); assert.match(rows.call_recap_emails[0].last_error, /too long/);
 reset(); scope.userId = cam;
 assert.equal((await worker.getCallRecapPreference()).enabled, false);
 assert.equal((await worker.getCallRecapReceipts()).length, 0);
@@ -343,6 +391,17 @@ await worker.processCallRecapEmail("receipt"); assert.equal(sent.length, 0); ass
 reset(); rows.interview_sessions[0].ended_at = null;
 await worker.processCallRecapEmail("receipt"); assert.equal(sent.length, 0, "Never email an unfinished call");
 reset(); let release;
+unattended(); gate = new Promise(r => { release = r; });
+const changedCapture = worker.processCallRecapEmail("receipt");
+await new Promise(r => setTimeout(r, 10));
+rows.meet_utterances[0].text += " A new turn arrived."; release(); await changedCapture;
+assert.equal(sent.length, 0, "Canonical speech is re-read before sending and changed evidence blocks delivery");
+reset(); unattended(); gate = new Promise(r => { release = r; });
+const revokedCapture = worker.processCallRecapEmail("receipt");
+await new Promise(r => setTimeout(r, 10));
+rows.meet_capture_subscribers = []; release(); await revokedCapture;
+assert.equal(sent.length, 0, "Revoked capture access during generation blocks delivery");
+reset();
 gate = new Promise(r => { release = r; });
 const running = worker.processCallRecapEmail("receipt");
 await new Promise(r => setTimeout(r, 10));
