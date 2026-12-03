@@ -214,6 +214,8 @@ export default function UpcomingCalls({
         provider?: "google" | "microsoft" | null;
         calendarCreated?: boolean;
         invitesSent?: number;
+        notetakerWarning?: string | null;
+        clientLinkWarning?: string | null;
       }>("/api/crm/upcoming", {
         method: "POST",
         body: JSON.stringify({
@@ -228,7 +230,10 @@ export default function UpcomingCalls({
           requestId: stableRequestId,
         }),
       });
-      if (result.calendarCreated && result.provider) {
+      const warnings = [result.clientLinkWarning, result.notetakerWarning].filter(Boolean).join(" ");
+      if (warnings) {
+        setSyncMsg(warnings);
+      } else if (result.calendarCreated && result.provider) {
         const provider = result.provider === "google" ? "Google" : "Microsoft";
         const invites = result.invitesSent
           ? ` ${result.invitesSent} guest invite${result.invitesSent === 1 ? "" : "s"} sent.`

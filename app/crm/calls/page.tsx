@@ -10,6 +10,7 @@ import UpcomingCalls from "@/components/crm/UpcomingCalls";
 import TaskComposer from "@/components/crm/TaskComposer";
 import MatrixRain from "@/components/MatrixRain";
 import { crmCompanyHref } from "@/lib/crm-navigation";
+import { completedCallsToday } from "@/lib/call-list-day";
 
 type CallState = "scored" | "summarising" | "failed" | "unrecorded" | "recording";
 
@@ -20,6 +21,7 @@ type Call = {
   company: string | null;
   company_id?: string | null;
   created_at: string;
+  ended_at?: string | null;
   cost: number | string | null;
   ref: string | null;
   scored?: boolean;
@@ -28,6 +30,8 @@ type Call = {
   error?: string | null;
   hasTranscript?: boolean;
   sharedCall?: boolean;
+  needsClient?: boolean;
+  nonClientKind?: "internal" | "recruitment" | "calendar" | null;
 };
 
 const stateOf = (c: Call): CallState =>
@@ -90,8 +94,11 @@ export default function CallsPage() {
       )
     );
     try {
-      await crmFetch(`/api/crm/calls/${encodeURIComponent(callId)}/assign`, {
-        method: "POST",
+      const upcoming = callId.startsWith("upcoming:");
+      const url = upcoming ? `/api/crm/upcoming/${encodeURIComponent(callId.slice(9))}`
+        : `/api/crm/calls/${encodeURIComponent(callId)}/assign`;
+      await crmFetch(url, {
+        method: upcoming ? "PATCH" : "POST",
         body: JSON.stringify({ companyId: c?.id || null }),
       });
     } catch {
@@ -147,6 +154,7 @@ export default function CallsPage() {
       )
     : calls;
   const broken = calls.filter((c) => stateOf(c) === "failed").length;
+  const finishedToday = completedCallsToday(calls).filter(c => hrefFor(c));
 
   return (
     <main className="relative z-10 mx-auto max-w-[1000px] px-5 py-10">
@@ -164,6 +172,22 @@ export default function CallsPage() {
           ◂ dashboard
         </Link>
       </header>
+
+      {finishedToday.length > 0 && (
+        <section aria-labelledby="completed-today" className="mb-4 rounded-xl border border-edge bg-panel/40 p-4">
+          <h2 id="completed-today" className="mb-2 font-mono text-[0.66rem] uppercase tracking-wider text-amber">Completed today</h2>
+          <ul className="divide-y divide-edge/50">
+            {finishedToday.map(c => (
+              <li key={c.id}>
+                <Link href={hrefFor(c)!} className="flex min-h-11 flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded px-2 py-2 text-bone hover:bg-bone/[0.04]">
+                  <span>{c.candidate || "Untitled call"}{c.company && <span className="ml-2 text-xs text-muted">{c.company}</span>}</span>
+                  <span className="text-sm text-sky">{stateOf(c) === "scored" ? "View summary ↗" : "View status ↗"}</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <TaskComposer />
 
@@ -233,6 +257,10 @@ export default function CallsPage() {
                     <CanonicalRecordLink href={crmCompanyHref(c.company_id)} className="inline-flex min-h-10 items-center" ariaLabel={`Open ${c.company}`}>
                       {c.company}
                     </CanonicalRecordLink>
+                  ) : c.nonClientKind ? (
+                    <span className="text-muted">{c.nonClientKind === "internal" ? "Internal" : c.nonClientKind === "recruitment" ? "Recruitment" : "Calendar entry"}</span>
+                  ) : c.sharedCall || c.needsClient === false ? (
+                    <span className="text-muted">{c.sharedCall ? "Shared call" : "Client linked"}</span>
                   ) : assigningId === c.id ? (
                     <CompanyLinkPicker
                       value={null}

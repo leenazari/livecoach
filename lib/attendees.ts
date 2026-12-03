@@ -27,12 +27,11 @@ export async function loadAttendeeConfig(): Promise<AttendeeConfig> {
         .select("internal_domains")
         .eq("id", profileId)
         .maybeSingle(),
-      supabaseAdmin.from("companies").select("id, name, profile, domain"),
+      supabaseAdmin.from("companies").select("id, name, profile, domain, website, owner_id"),
       supabaseAdmin
         .from("contacts")
-        .select("company_id, email")
-        .not("company_id", "is", null)
-        .not("email", "is", null),
+        .select("company_id, email, alternate_emails:attributes->emails")
+        .not("company_id", "is", null),
     ]);
   if (profileError) throw profileError;
   if (companiesError) throw companiesError;
@@ -60,8 +59,10 @@ export async function loadAttendeeConfig(): Promise<AttendeeConfig> {
   const contactEmailToCompany = new Map<string, string>();
   const ambiguousEmails = new Set<string>();
   for (const contact of contacts || []) {
-    const email = String((contact as any).email || "").toLowerCase().trim();
-    if (email) {
+    const aliases = Array.isArray(contact.alternate_emails) ? contact.alternate_emails : [];
+    for (const address of [contact.email, ...aliases]) {
+      if (typeof address !== "string" || !address.trim()) continue;
+      const email = address.toLowerCase().trim();
       const companyId = (contact as any).company_id as string;
       const existing = contactEmailToCompany.get(email);
       if (existing && existing !== companyId) ambiguousEmails.add(email);
@@ -74,7 +75,8 @@ export async function loadAttendeeConfig(): Promise<AttendeeConfig> {
   const ambiguousDomains = new Set<string>();
   const companyById = new Map<string, any>();
   for (const company of companies || []) {
-    const domain = String((company as any).domain || "").toLowerCase().trim();
+    const domain = String(company.domain || company.website || "").toLowerCase().trim()
+      .replace(/^https?:\/\//, "").replace(/^www\./, "").split(/[/?#]/)[0].replace(/:\d+$/, "");
     if (domain) {
       const existing = companyByDomain.get(domain);
       if (existing && existing !== company.id) ambiguousDomains.add(domain);

@@ -230,7 +230,7 @@ const db = { from(table) {
         matched.forEach(r => Object.assign(r, plain(payload)));
       }
       if (action === "upsert") {
-        for (const p of payload) if (!rows[table].some(r => r.workspace_id === p.workspace_id && r.owner_id === p.owner_id && r.session_id === p.session_id))
+        for (const p of Array.isArray(payload) ? payload : [payload]) if (!rows[table].some(r => r.workspace_id === p.workspace_id && r.owner_id === p.owner_id && r.session_id === p.session_id))
           rows[table].push({ id: `receipt-${rows[table].length}`, status: "queued", attempts: 0, lease_until: null, created_at: new Date().toISOString(), ...plain(p) });
       }
       return { data: plain(single ? matched[0] || null : matched), error: null };
@@ -238,6 +238,7 @@ const db = { from(table) {
   }; return q;
 } };
 const deps = {
+  "@/lib/public-app-url": { publicAppOrigin: () => "https://www.livecoachcrm.com" },
   "@/lib/supabase": { supabaseService: db },
   "@/lib/meet-transcript": compile("lib/meet-transcript.ts", { "@/lib/supabase": { supabaseService: db } }),
   "@/lib/record-scope": { resolveRecordScope: async () => ({ ...scope }) },
@@ -277,6 +278,24 @@ assert.equal(rows.call_recap_emails[0].status, "sent"); assert.equal(modelCalls,
 await worker.processCallRecapEmail("receipt"); assert.equal(sent.length, 1); assert.equal(modelCalls, 2);
 await worker.discoverCallRecapEmails(); await worker.discoverCallRecapEmails();
 assert.equal(rows.call_recap_emails.length, 1, "Discovery never duplicates a canonical session");
+const savedCall = { id: callId, sessionId: "s1", createdAt: "2026-11-23T16:15:00Z" };
+reset(); rows.call_recap_emails = [];
+await Promise.all([worker.queueCallRecapAfterSave(savedCall), worker.runCallRecapEmails()]);
+assert.equal(rows.call_recap_emails.length, 1);
+assert.equal(sent.length, 1, "Summary save and the scheduled job share the exact same send claim");
+reset(); rows.call_recap_emails = []; await worker.saveCallRecapPreference(false);
+await worker.queueCallRecapAfterSave(savedCall);
+assert.equal(sent.length, 0);
+assert.equal(rows.call_recap_emails.length, 0, "Summary save respects a disabled personal setting");
+function assertPrivateLinkOnly() {
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].to, "lee@example.test");
+  assert.equal(sent[0].subject, "Your LiveCoach call summary is ready");
+  assert.ok(sent[0].text.includes(`https://www.livecoachcrm.com/crm/calls/${callId}`));
+  assert.doesNotMatch(sent[0].text + sent[0].html, /Jane|pilot outline|PRIVATE_|extremely confidential/);
+  assert.equal(rows.call_recap_emails[0].status, "sent");
+  assert.deepEqual(rows.call_recap_emails[0].recap, { privateLinkOnly: true });
+}
 function unattended() {
   rows.interview_sessions[0].transcript = null;
   rows.meet_capture_subscribers.push({ workspace_id: workspace, owner_id: lee, session_id: "s1", capture_id: "capture" });
@@ -321,7 +340,7 @@ await worker.processCallRecapEmail("receipt");
 assert.match(rows.call_recap_emails[0].last_error, /could not be read/);
 reset(); rows.interview_sessions[0].transcript = "x".repeat(180001);
 await worker.processCallRecapEmail("receipt");
-assert.equal(sent.length, 0); assert.equal(modelCalls, 0); assert.match(rows.call_recap_emails[0].last_error, /too long/);
+assertPrivateLinkOnly(); assert.equal(modelCalls, 0);
 reset(); scope.userId = cam;
 assert.equal((await worker.getCallRecapPreference()).enabled, false);
 assert.equal((await worker.getCallRecapReceipts()).length, 0);
@@ -355,15 +374,11 @@ await assert.rejects(worker.processCallRecapEmail("receipt"), /ACCESS_DENIED/); 
 reset(); rows.app_config[0].visibility = "team";
 assert.equal((await worker.getCallRecapPreference()).enabled, false, "Never inherit team opt-in");
 reset(); hold = true;
-await worker.processCallRecapEmail("receipt"); assert.equal(sent.length, 0); assert.equal(rows.call_recap_emails[0].status, "needs_review");
-assert.match(rows.call_recap_emails[0].last_error, /privacy check could not approve/);
+await worker.processCallRecapEmail("receipt"); assertPrivateLinkOnly();
 reset(); missingCoverage = true;
-await worker.processCallRecapEmail("receipt"); assert.equal(sent.length, 0); assert.equal(rows.call_recap_emails[0].status, "needs_review");
-assert.match(rows.call_recap_emails[0].last_error, /did not account for all the requests/);
-assert.equal(rows.call_recap_emails[0].recap.version, 0, "Incomplete action registers never become sendable");
+await worker.processCallRecapEmail("receipt"); assertPrivateLinkOnly();
 reset(); modelResponse = { content: [{ type: "text", text: "{truncated" }], stop_reason: "max_tokens" };
-await worker.processCallRecapEmail("receipt"); assert.equal(sent.length, 0); assert.equal(modelCalls, 1);
-assert.match(rows.call_recap_emails[0].last_error, /not returned in a complete readable format/);
+await worker.processCallRecapEmail("receipt"); assertPrivateLinkOnly(); assert.equal(modelCalls, 1);
 reset(); modelResponse = { content: [{ type: "text", text: JSON.stringify({ ...detailedReferenced, actions: [{ ...detailedReferenced.actions[0], due: "Wednesday" }] }) }] };
 await worker.processCallRecapEmail("receipt"); assert.equal(sent.length, 1); assert.equal(modelCalls, 2);
 assert.doesNotMatch(sent[0].text, /Wednesday/);
@@ -371,9 +386,13 @@ assert.equal(rows.call_recap_emails[0].recap.actions[0].due, null);
 reset(); rows.call_recap_emails[0].source_hash = require("node:crypto").createHash("sha256").update(transcript).digest("hex");
 rows.call_recap_emails[0].recap = { version: 0, generation: content.CALL_RECAP_GENERATION, proposed: detailedReferenced };
 await worker.processCallRecapEmail("receipt"); assert.equal(sent.length, 1); assert.equal(modelCalls, 1, "Unchanged unapproved proposals are revalidated and reviewed, never re-extracted or sent unchecked");
-reset(); hold = true;
-await worker.processCallRecapEmail("receipt"); assert.equal(sent.length, 0);
-assert.equal(rows.call_recap_emails[0].recap.version, 0, "A failed privacy review never promotes a proposal to sendable content");
+reset(); modelResponse = { content: [{ type: "text", text: JSON.stringify({ ...detailedReferenced,
+  actions: [{ ...detailedReferenced.actions[0], evidenceIds: [1000] }] }) }] };
+await worker.processCallRecapEmail("receipt"); assertPrivateLinkOnly();
+await worker.runCallRecapEmails(); assert.equal(sent.length, 1, "The reviewed-out recap never sends a second copy");
+reset(); rows.call_recap_emails[0].status = "needs_review";
+await worker.processCallRecapEmail("receipt");
+assert.equal(modelCalls, 0); assert.equal(sent.length, 0, "Held historical receipts are not reactivated");
 reset(); rows.call_recap_emails[0].status = "sent"; rows.call_recap_emails[0].recap = recap;
 await worker.processCallRecapEmail("receipt"); assert.equal(modelCalls, 0); assert.equal(sent.length, 0, "Existing v1 deliveries are never resent after the generator upgrade");
 reset(); sendFailure = true;

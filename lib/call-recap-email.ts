@@ -8,6 +8,7 @@ import { loadHostIdentityForUser } from "@/lib/speakers";
 import { openai, OPENAI_MODEL_LIVE } from "@/lib/openai";
 import { logModelUsage } from "@/lib/usage";
 import { readSavedMeetTranscript } from "@/lib/meet-transcript";
+import { publicAppOrigin } from "@/lib/public-app-url";
 import { CALL_RECAP_KEY, CALL_RECAP_CURSOR_KEY, CALL_RECAP_GENERATION, CALL_RECAP_DETAIL_INSTRUCTIONS, CALL_RECAP_DETAIL_FORMAT, CALL_RECAP_DETAIL_REVIEW_FORMAT, CALL_RECAP_DETAIL_REVIEW_INSTRUCTIONS, detailedRecapReviewInput, selectReviewedCallRecap, callRecapReviewMessage, callRecapPassages, callRecapParticipants, recapPreference, validateDetailedCallRecap, renderCallRecap } from "@/lib/call-recap";
 
 const receiptQuery = (scope: RecordScope) => supabaseService.from("call_recap_emails").select("*").eq("workspace_id", scope.workspaceId).eq("owner_id", scope.userId);
@@ -47,7 +48,7 @@ export async function saveCallRecapPreference(enabled: boolean) {
 export async function getCallRecapReceipts(callId?: string) {
   const scope = await requireActiveRecapScope();
   let query = supabaseService.from("call_recap_emails")
-    .select("call_id,status,recipient,sent_at,last_error,created_at")
+    .select("call_id,status,recipient,sent_at,last_error,created_at,private_link_only:recap->privateLinkOnly")
     .eq("workspace_id", scope.workspaceId).eq("owner_id", scope.userId);
   if (callId) query = query.eq("call_id", callId);
   const { data, error } = await query.order("created_at", { ascending: false }).limit(callId ? 1 : 5);
@@ -82,6 +83,33 @@ export async function discoverCallRecapEmails() {
   }
   const last = calls[calls.length - 1];
   await setAppConfigValue({ key: CALL_RECAP_CURSOR_KEY, value: JSON.stringify({ enabledSince: preference.enabledSince, at: last.created_at, id: last.id }), visibility: "private" });
+}
+
+// Start from the just-saved summary. Cron still discovers anything whose
+// request was interrupted. Both entry points share the same durable receipt.
+export async function queueCallRecapAfterSave(call: { id: string; sessionId: string; createdAt: string }) {
+  const scope = await requireActiveRecapScope();
+  const preference = await getCallRecapPreference();
+  if (!preference.enabled || !preference.enabledSince ||
+      Date.parse(call.createdAt) < Date.parse(preference.enabledSince)) return;
+  const { error } = await supabaseService.from("call_recap_emails").upsert({
+    workspace_id: scope.workspaceId, owner_id: scope.userId,
+    call_id: call.id, session_id: call.sessionId,
+  }, { onConflict: "workspace_id,owner_id,session_id", ignoreDuplicates: true });
+  if (error) throw error;
+  const { data, error: readError } = await receiptQuery(scope)
+    .eq("call_id", call.id).eq("session_id", call.sessionId).maybeSingle();
+  if (readError) throw readError;
+  if (data?.id) await processCallRecapEmail(data.id);
+}
+
+export function privateCallSummaryLinkMessage(callId: string) {
+  const href = `${publicAppOrigin()}/crm/calls/${encodeURIComponent(callId)}`;
+  return {
+    subject: "Your LiveCoach call summary is ready",
+    text: `Open your saved call summary in LiveCoach: ${href}\n\nThe detailed email recap could not be verified, so no meeting details are included here. Sign in to view your summary.`,
+    html: `<p><a href="${href}">Open your saved call summary in LiveCoach</a></p><p>The detailed email recap could not be verified, so no meeting details are included here. Sign in to view your summary.</p>`,
+  };
 }
 
 async function loadRecapSource(scope: RecordScope, receipt: any) {
@@ -148,43 +176,53 @@ export async function processCallRecapEmail(id: string) {
     }
     const transcript = String(session.transcript || "").trim();
     if (transcript.length < 30) throw new Error("RECAP_SOURCE_NOT_READY");
-    if (transcript.length > 180000) throw new Error("RECAP_REVIEW_REQUIRED_LIMITS");
     const sourceHash = hash(transcript);
-    const host = await loadHostIdentityForUser(scope.userId, scope.workspaceId);
     let recap = row.source_hash === sourceHash && row.recap?.version === CALL_RECAP_GENERATION ? row.recap : null;
-    if (!recap) {
-      let parsed: any = row.source_hash === sourceHash && row.recap?.version === 0 && row.recap?.generation === CALL_RECAP_GENERATION ? row.recap.proposed : null;
-      if (!parsed) {
-        const response = await openai.messages.create({ model: OPENAI_MODEL_LIVE, max_tokens: 14000, temperature: 0,
-          system: CALL_RECAP_DETAIL_INSTRUCTIONS,
-          response_format: CALL_RECAP_DETAIL_FORMAT,
-          messages: [{ role: "user", content: JSON.stringify({ hostName: host.name, passages: callRecapPassages(transcript) }) }],
+    let privateLinkOnly = false;
+    let hostName = "";
+    try {
+      if (transcript.length > 180000) throw new Error("RECAP_REVIEW_REQUIRED_LIMITS");
+      hostName = (await loadHostIdentityForUser(scope.userId, scope.workspaceId)).name || "";
+      if (!recap) {
+        let parsed: any = row.source_hash === sourceHash && row.recap?.version === 0 && row.recap?.generation === CALL_RECAP_GENERATION ? row.recap.proposed : null;
+        if (!parsed) {
+          const response = await openai.messages.create({ model: OPENAI_MODEL_LIVE, max_tokens: 14000, temperature: 0,
+            system: CALL_RECAP_DETAIL_INSTRUCTIONS,
+            response_format: CALL_RECAP_DETAIL_FORMAT,
+            messages: [{ role: "user", content: JSON.stringify({ hostName, passages: callRecapPassages(transcript) }) }],
+          });
+          await logModelUsage("call_recap_email", "live", (response as any).usage, { stop_reason: response.stop_reason, receipt_id: id }, scope);
+          if (response.stop_reason === "max_tokens") throw new Error("RECAP_REVIEW_REQUIRED_FORMAT");
+          try { parsed = JSON.parse(textOf(response)); } catch { throw new Error("RECAP_REVIEW_REQUIRED_FORMAT"); }
+          // Private, unapproved proposal with passage IDs only, no copied source.
+          // It is NEVER eligible for sending or returned by the browser API.
+          // Keeping it allows a failed check to be diagnosed without paying to
+          // re-extract the unchanged call. Only the current generation passes
+          // both detail and coverage checks. Already-sent receipts never replay.
+          await update({ recap: { version: 0, generation: CALL_RECAP_GENERATION, proposed: parsed }, source_hash: sourceHash });
+        }
+        recap = validateDetailedCallRecap(parsed, transcript, hostName);
+        // The review sees all safe passages, not only the chosen bullets, so it
+        // can catch missing requests as well as unsafe or incorrect claims.
+        const review = await openai.messages.create({ model: OPENAI_MODEL_LIVE, max_tokens: 2200, temperature: 0,
+          system: CALL_RECAP_DETAIL_REVIEW_INSTRUCTIONS,
+          response_format: CALL_RECAP_DETAIL_REVIEW_FORMAT,
+          messages: [{ role: "user", content: JSON.stringify(detailedRecapReviewInput(recap, parsed, transcript, hostName)) }],
         });
-        await logModelUsage("call_recap_email", "live", (response as any).usage, { stop_reason: response.stop_reason, receipt_id: id }, scope);
-        if (response.stop_reason === "max_tokens") throw new Error("RECAP_REVIEW_REQUIRED_FORMAT");
-        try { parsed = JSON.parse(textOf(response)); } catch { throw new Error("RECAP_REVIEW_REQUIRED_FORMAT"); }
-        // Private, unapproved proposal with passage IDs only, no copied source.
-        // It is NEVER eligible for sending or returned by the browser API.
-        // Keeping it allows a failed check to be diagnosed without paying to
-        // re-extract the unchanged call. Only the current generation passes
-        // both detail and coverage checks. Already-sent receipts never replay.
-        await update({ recap: { version: 0, generation: CALL_RECAP_GENERATION, proposed: parsed }, source_hash: sourceHash });
+        await logModelUsage("call_recap_privacy_review", "live", (review as any).usage, {}, scope);
+        let verdict: any;
+        try { verdict = JSON.parse(textOf(review)); } catch { throw new Error("RECAP_REVIEW_REQUIRED_PRIVACY"); }
+        if (review.stop_reason === "max_tokens") throw new Error("RECAP_REVIEW_REQUIRED_PRIVACY");
+        if (verdict.coverageComplete !== true) throw new Error("RECAP_REVIEW_REQUIRED_COVERAGE");
+        recap = selectReviewedCallRecap(recap, verdict);
+        await update({ status: "ready", recap, source_hash: sourceHash, meeting_at: session.started_at || session.created_at, last_error: null });
       }
-      recap = validateDetailedCallRecap(parsed, transcript, host.name || "");
-      // The review sees all safe passages, not only the chosen bullets, so it
-      // can catch missing requests as well as unsafe or incorrect claims.
-      const review = await openai.messages.create({ model: OPENAI_MODEL_LIVE, max_tokens: 2200, temperature: 0,
-        system: CALL_RECAP_DETAIL_REVIEW_INSTRUCTIONS,
-        response_format: CALL_RECAP_DETAIL_REVIEW_FORMAT,
-        messages: [{ role: "user", content: JSON.stringify(detailedRecapReviewInput(recap, parsed, transcript, host.name)) }],
-      });
-      await logModelUsage("call_recap_privacy_review", "live", (review as any).usage, {}, scope);
-      let verdict: any;
-      try { verdict = JSON.parse(textOf(review)); } catch { throw new Error("RECAP_REVIEW_REQUIRED_PRIVACY"); }
-      if (review.stop_reason === "max_tokens") throw new Error("RECAP_REVIEW_REQUIRED_PRIVACY");
-      if (verdict.coverageComplete !== true) throw new Error("RECAP_REVIEW_REQUIRED_COVERAGE");
-      recap = selectReviewedCallRecap(recap, verdict);
-      await update({ status: "ready", recap, source_hash: sourceHash, meeting_at: session.started_at || session.created_at, last_error: null });
+    } catch (reviewFailure) {
+      // Fall back only after a verified, saved call failed detailed review.
+      // Put no title, participants, actions, quotes or model output in the
+      // email. The link still requires the recipient's LiveCoach access.
+      if (!String((reviewFailure as Error | null)?.message || "").startsWith("RECAP_REVIEW_REQUIRED_")) throw reviewFailure;
+      privateLinkOnly = true;
     }
     // Recheck live permissions and consent after model work, immediately before
     // sending. A revoked account cannot finish an already-running delivery.
@@ -201,10 +239,14 @@ export async function processCallRecapEmail(id: string) {
     if (!connection.provider || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) throw new Error("RECAP_MAILBOX_UNAVAILABLE");
     // Formatting is universal, but priority order is the exact recipient's.
     // Refresh attendees from this verified source even when using cached v2 data.
-    const message = renderCallRecap({ ...recap, participants: callRecapParticipants(transcript, host.name) }, session.started_at || session.created_at, { recipientName: host.name });
+    const message = privateLinkOnly
+      ? privateCallSummaryLinkMessage(row.call_id)
+      : renderCallRecap({ ...recap, participants: callRecapParticipants(transcript, hostName) }, session.started_at || session.created_at, { recipientName: hostName });
     // Durable send barrier. Even if the process dies, the next run only reports
     // an uncertain outcome. It never retries the external side effect.
-    await update({ status: "sending", recipient, last_error: null });
+    await update({ status: "sending", recipient, last_error: null,
+      ...(privateLinkOnly ? { recap: { privateLinkOnly: true }, source_hash: sourceHash,
+        meeting_at: session.started_at || session.created_at } : {}) });
     sendClaimed = true;
     const sent = await sendConnectedMail({ to: recipient, ...message }, scope.userId);
     if (!sent.ok) throw new Error("RECAP_DELIVERY_UNCONFIRMED");

@@ -68,9 +68,8 @@ export async function resolveCallLead(
       companyId
         ? supabaseAdmin
             .from("contacts")
-            .select("name,email")
+            .select("name,email,alternate_emails:attributes->emails")
             .eq("company_id", companyId)
-            .not("email", "is", null)
             .limit(50)
         : Promise.resolve({ data: [], error: null }),
     ]);
@@ -78,7 +77,12 @@ export async function resolveCallLead(
   if (companyResult.error) throw companyResult.error;
   if (contactsResult.error) throw contactsResult.error;
 
-  const contacts = contactsResult.data || [];
+  const contacts = (contactsResult.data || []).flatMap(contact => [
+    { name: contact.name, email: contact.email },
+    ...(Array.isArray(contact.alternate_emails) ? contact.alternate_emails
+      .filter((email): email is string => typeof email === "string")
+      .map(email => ({ name: contact.name, email })) : []),
+  ]);
   const internalDomains = [
     ...FALLBACK_INTERNAL_DOMAINS,
     ...(Array.isArray((profile as any)?.internal_domains)
@@ -117,10 +121,18 @@ export async function resolveCallLead(
               protectedDomains: internalDomains,
             })))
       );
-  const primary = pickPrimaryAttendee(eligibleAttendees, {
+  const contactEmails = new Set(contacts.map(contact => String(contact.email || "").toLowerCase().trim()).filter(Boolean));
+  // The company is already verified. Don't promote a differently named
+  // guest or referrer just because several people from that client joined.
+  const companyAttendees = eligibleAttendees.filter(attendee =>
+    !attendee.self && attendee.responseStatus !== "declined" && attendee.email &&
+      (contactEmails.has(attendee.email.toLowerCase().trim()) ||
+       (companyDomain && calendarEmailDomain(attendee.email) === companyDomain))
+  );
+  const primary = pickPrimaryAttendee(companyId && !companyInternal && companyAttendees.length ? companyAttendees : eligibleAttendees, {
     title: call.title,
     companyDomain,
-    contactEmails: contacts.map((contact: any) => contact.email),
+    contactEmails: [...contactEmails],
     internalDomains,
     selfEmails,
   });

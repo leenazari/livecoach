@@ -3,9 +3,9 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { crmFetch } from "@/lib/crm";
 
-type Receipt = { call_id: string; status: string; recipient: string | null; sent_at: string | null; last_error: string | null; created_at: string };
+type Receipt = { call_id: string; status: string; recipient: string | null; sent_at: string | null; last_error: string | null; created_at: string; private_link_only?: boolean };
 type State = { enabled: boolean; receipts: Receipt[] };
-const label = (r: Receipt) => r.status === "sent" ? `Recap emailed to ${r.recipient}`
+const label = (r: Receipt) => r.status === "sent" ? `${r.private_link_only ? "Private summary link" : "Recap"} emailed to ${r.recipient}`
   : r.status === "uncertain" ? "Delivery needs checking"
   : r.status === "needs_review" ? "Recap held for review"
   : r.status === "skipped" ? "Recap not sent"
@@ -38,7 +38,7 @@ export default function CallRecapEmails({ callId }: { callId?: string }) {
         {saving ? "Saving…" : !state ? "Loading preference…" : state.enabled ? "On · turn off" : "Off · turn on"}
       </button>}
     </div>
-    <p className="mt-2 text-sm leading-relaxed text-muted">Attendees, brief context and action bullets by person, with your own priorities first. Traffic lights highlight stated timing — red for urgent or due now, amber for the next seven days, green for later. Unclear timing stays uncoloured. Emailed only to your own connected mailbox after new calls finish, usually within five minutes of the summary being saved.</p>
+    <p className="mt-2 text-sm leading-relaxed text-muted">Attendees, brief context and actions by person, with your priorities first. LiveCoach starts preparing the email as soon as the summary saves. If the detailed recap can’t be verified, you get a private link instead. Recaps go only to your connected mailbox.</p>
     {!callId && <p className="mt-2 text-sm text-muted">Private notes, coaching scores and internal CRM context are excluded. Prospects are never emailed automatically. This preference applies only to your account.</p>}
     {error && <p role="alert" className="mt-3 text-sm text-rust">{error}</p>}
     {state && !state.enabled && <p className="mt-3 text-sm text-muted">Automatic recap emails are off for your account. {callId && <Link href="/settings#call-recap-emails" className="text-amber underline">Manage in Settings</Link>}</p>}

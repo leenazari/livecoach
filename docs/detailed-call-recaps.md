@@ -42,18 +42,21 @@ Unknown timing is not treated as low priority or completed.
 - Unknown recipients and unsupported dates stay unconfirmed. The review checks
   that a requester has not been confused with the person asked to do the work.
 - A separate review scans all safe passages for missing requests as well as
-  privacy and accuracy. Failed coverage holds the email for review, not delivery
-  of a misleadingly abbreviated list. Private asides stay excluded.
+  privacy and accuracy. Failed coverage or privacy review keeps all meeting
+  details out of the email. An opted-in user receives a private link to the
+  saved call instead. It requires normal LiveCoach sign-in and permissions.
 - Bounds of 100 actions, 16 points and 24 decisions are safety limits, not list
   targets. Exceeding them or hitting model output limits fails closed. No slice
   silently cuts a valid register down to ten or twelve entries.
 
 ## Persistence and delivery
 
-Only version 2 proposals that passed validation and review can be delivered by
-the updated worker. Proposals are checkpointed against both generation version
+Saving a completed summary starts the email job. The existing scheduled job
+still recovers interrupted work and uses the same send receipt. Only version 2
+proposals that passed validation and review can be included in the email.
+Proposals are checkpointed against both generation version
 and transcript hash, so an unchanged interrupted extraction is not repeated.
-Already-sent legacy receipts remain sent and are not replayed by the upgrade.
+Already-sent and previously held legacy receipts are not replayed by the upgrade.
 The exact-account opt-in, active-member recheck, canonical source recheck and
 durable uncertain-send barrier are unchanged. Recaps go only to the user's own
 connected mailbox. This feature does not assign tasks to other people or email

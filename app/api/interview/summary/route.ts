@@ -21,6 +21,8 @@ import { normalizeCallSummaryActions } from "@/lib/call-summary-actions";
 import { resolveRecordScope } from "@/lib/record-scope";
 import { loadSharedCallAccess } from "@/lib/shared-call-access";
 import { callTranscriptHash, callSummaryContentHash, revisedSummaryPackage, summarySourceEvidence } from "@/lib/call-summary-freshness";
+import { waitUntil } from "@vercel/functions";
+import { queueCallRecapAfterSave } from "@/lib/call-recap-email";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -625,6 +627,11 @@ Return the JSON assessment now.`;
       if (savedCallError) throw savedCallError;
       if (!savedCall?.id) throw new Error("Summary write returned no saved record");
       summarySaveConfirmed = true;
+      if (sessionId) {
+        waitUntil(queueCallRecapAfterSave({
+          id: savedCall.id, sessionId, createdAt: savedCall.created_at,
+        }).catch(() => console.error("Personal call recap was left for the scheduled retry")));
+      }
       // Keep the call-event row in step when we auto-linked one that started
       // without a client (matched by session_id), so both sides agree.
       if (resolvedCompanyId && sessionId) {
