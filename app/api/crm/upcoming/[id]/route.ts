@@ -2,12 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase";
 import { ensureWorkspaceProfileId } from "@/lib/workspace-profile";
 import { inferLink, loadAttendeeConfig } from "@/lib/attendees";
+import { calendarNonClientKind } from "@/lib/attendee-linking";
 import { getWorkstreamScope, resolveCallScope } from "@/lib/workstreams";
 import { privateRecordFields, resolveRecordScope } from "@/lib/record-scope";
-import { resolveCallLead, resolvePrimaryAttendeeForCall } from "@/lib/call-subject";
+import { resolveCallLead } from "@/lib/call-subject";
 import { preserveCallLeadMetadata } from "@/lib/call-lead-context";
 import { crmBlockerPayload } from "@/lib/crm-blocker";
-import { calendarEmailDomain } from "@/lib/calendar-subject";
 import { appendBrainCallFocusNote } from "@/lib/brain-call-actions";
 import {
   deleteConnectedCalendarEvent,
@@ -85,50 +85,25 @@ export async function GET(
     // Repair older calendar rows that have a guest but were never linked to a
     // client. Exact saved contact-email matches are conservative and give Prep
     // access to the correct relationship history immediately.
-    if (!data.company_id && Array.isArray(data.attendees)) {
+    if (!data.company_id && !canonicalIsAnotherUser && Array.isArray(data.attendees) && !calendarNonClientKind(data)) {
       const config = await loadAttendeeConfig();
       const link = inferLink(data.attendees, config, { title: data.title });
-      let repairedCompanyId = link.companyId;
-      // Legacy calls did not always create a contact. Resolve the one lead
-      // attendee first, then try their domain or prior history. Never scan every
-      // invitee in calendar order because internal supporting attendees are not
-      // the subject of the meeting.
-      if (!repairedCompanyId) {
-        const primary = await resolvePrimaryAttendeeForCall(data);
-        if (primary?.email) {
-          repairedCompanyId =
-            config.contactEmailToCompany.get(primary.email) ||
-            config.companyByDomain.get(calendarEmailDomain(primary.email)) ||
-            null;
-        }
-        if (!repairedCompanyId && primary?.name) {
-          const { data: history } = await supabaseAdmin
-            .from("interview_summaries")
-            .select("company_id")
-            .ilike("candidate", primary.name)
-            .not("company_id", "is", null)
-            .order("created_at", { ascending: false })
-            .limit(10);
-          // Rows are newest first. The most recent linked call is the best home
-          // for this recurring relationship when legacy data was split across
-          // several auto-created calendar-title records.
-          if (history?.[0]?.company_id) {
-            repairedCompanyId = history[0].company_id;
-          }
-        }
-      }
+      const repairedCompanyId = link.companyId;
       const repairedAccess = repairedCompanyId
         ? await loadAssignedClientAccess(repairedCompanyId, account)
         : null;
       if (repairedAccess) {
-        data.company_id = repairedCompanyId;
-        await supabaseAdmin
+        const { data: linked, error: linkError } = await supabaseAdmin
           .from("upcoming_calls")
           .update({ company_id: repairedCompanyId })
           .eq("id", params.id)
           .eq("workspace_id", account.workspaceId)
           .eq("owner_id", account.userId)
-          .is("company_id", null);
+          .is("company_id", null)
+          .select("company_id")
+          .maybeSingle();
+        if (linkError) throw linkError;
+        if (linked) data.company_id = linked.company_id;
       }
     }
     let company: string | null = null;

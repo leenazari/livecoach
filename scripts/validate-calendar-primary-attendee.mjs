@@ -344,7 +344,8 @@ assert.match(emailPull, /email !== resolved\.primaryAttendee\.email/);
 assert.match(emailPull, /emailMayInfluenceCompanyIntent/);
 assert.match(emailPull, /email_context_counterparty_email/);
 assert.match(upcomingRoute, /primaryAttendee/);
-assert.match(upcomingRoute, /config\.companyByDomain\.get/);
+assert.match(upcomingRoute, /inferLink\(data\.attendees, config/);
+assert.doesNotMatch(upcomingRoute, /ilike\("candidate"/, "A similar name cannot attach old client history");
 assert.doesNotMatch(upcomingRoute, /const names = data\.attendees/);
 assert.match(callPage, /\(call as any\)\.primaryAttendee/);
 assert.match(callPage, /upcomingId: upcoming/);
@@ -369,6 +370,6 @@ assert.match(workstreams, /hasLeadDecision/);
 assert.match(calendarSync, /shouldRepairStaleCalendarCompanyLink/);
 assert.match(calendarSync, /companyId !== currentCompanyId/);
 assert.match(calendarSync, /\.\.\.privateRecordFields\(scope\)/);
-assert.match(calendarSync, /company_id: repairedCompany\.get[\s\S]{0,300}intent: null[\s\S]{0,200}prep: null[\s\S]{0,120}prepped: false/);
+assert.match(calendarSync, /company_id: repairedCompany\.get[\s\S]{0,500}intent: null[\s\S]{0,200}prep: null[\s\S]{0,120}prepped: false/);
 
 console.log("calendar primary attendee validation passed");

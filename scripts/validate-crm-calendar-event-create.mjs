@@ -122,7 +122,7 @@ assert.match(route, /createConnectedCalendarEvent/);
 assert.match(route, /calendarRecurrence\(body\.recurrence/);
 assert.match(route, /source: calendarEvent\?\.provider \|\| "manual"/);
 assert.match(route, /external_id: calendarEvent\?\.externalId \|\| null/);
-assert.match(route, /attendees: calendarEvent\?\.attendees/);
+assert.match(route, /const attendees = calendarEvent\?\.attendees/);
 assert.match(route, /\.eq\("owner_id", scope\.userId\)/);
 assert.match(route, /Press Sync to recover it/);
 

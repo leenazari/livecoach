@@ -42,6 +42,9 @@ type Task = {
     crossRelationship?: boolean;
     sourceCallId?: string;
     sourceLabel?: string;
+    draftProvider?: string;
+    draftStatus?: string;
+    gmailDraftMessageId?: string;
     outreachProspectId?: string | null;
     [k: string]: any;
   } | null;
@@ -729,6 +732,14 @@ export default function TaskList({
               >
                 via {t.payload.sourceLabel || "related call"} ↗
               </Link>
+            ) : null}
+            {!done && t.payload?.draftProvider === "gmail" && t.payload.draftStatus === "unsent" &&
+              /^[0-9a-f]{16}$/i.test(t.payload.gmailDraftMessageId || "") ? (
+              <a href={`https://mail.google.com/mail/#all/${t.payload.gmailDraftMessageId}`}
+                target="_blank" rel="noopener noreferrer"
+                className="flex-none rounded-full border border-sky/40 px-2 py-0.5 font-mono text-[0.54rem] text-sky hover:underline">
+                Open Gmail draft ↗
+              </a>
             ) : null}
 
             {/* Prep to-dos are derived from the call, so there's no row to

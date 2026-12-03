@@ -13,6 +13,8 @@ import { validMeetingUrl } from "@/lib/meeting-url";
 import { crmBlockerPayload } from "@/lib/crm-blocker";
 import { loadAssignedClientAccess } from "@/lib/assigned-client-access";
 import { scheduleAutomaticNotetakersForUpcomingIds } from "@/lib/automatic-precall";
+import { loadAttendeeConfig } from "@/lib/attendees";
+import { resolveCalendarBookingClient } from "@/lib/calendar-booking-client";
 
 export const runtime = "nodejs";
 // Keep this a dynamic function: a no-arg GET would otherwise be statically
@@ -263,12 +265,31 @@ export async function POST(req: NextRequest) {
             recurrence,
           })
         : null;
+    const attendees = calendarEvent?.attendees || attendeeResult.emails.map((email) => ({
+      email,
+      displayName: email,
+      self: false,
+      responseStatus: "needsAction",
+    }));
+    let linkedCompanyId = companyId;
+    let clientLinkWarning: string | null = null;
+    if (!linkedCompanyId && startIso && attendees.length) {
+      try {
+        linkedCompanyId = await resolveCalendarBookingClient(
+          { title: eventTitle, attendees }, await loadAttendeeConfig(), scope,
+        );
+      } catch {
+        clientLinkWarning = calendarEvent
+          ? "The booking is saved. Its client link could not be confirmed. Refresh the calendar sync to check it."
+          : "The booking is saved. Its client link could not be confirmed. Open the call to check it.";
+      }
+    }
 
     const { data, error } = await supabaseAdmin
       .from("upcoming_calls")
       .insert({
         ...privateRecordFields(scope),
-        company_id: companyId,
+        company_id: linkedCompanyId,
         title: eventTitle,
         scheduled_at: calendarEvent?.scheduledAt || startIso,
         meeting_url: calendarEvent?.meetingUrl || meetingUrl || null,
@@ -279,12 +300,7 @@ export async function POST(req: NextRequest) {
         prepped: false,
         source: calendarEvent?.provider || "manual",
         external_id: calendarEvent?.externalId || null,
-        attendees: calendarEvent?.attendees || attendeeResult.emails.map((email) => ({
-          email,
-          displayName: email,
-          self: false,
-          responseStatus: "needsAction",
-        })),
+        attendees,
       })
       .select(
         "id,company_id,title,scheduled_at,meeting_url,intent,prepped,source,external_id,attendees"
@@ -364,6 +380,7 @@ export async function POST(req: NextRequest) {
       invitesSent: calendarEvent ? attendeeResult.emails.length : 0,
       reused: false,
       notetakerWarning,
+      clientLinkWarning,
     });
   } catch (err: any) {
     const message = err?.message || "failed to schedule the call";

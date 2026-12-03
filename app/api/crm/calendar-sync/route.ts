@@ -7,10 +7,10 @@ import { setAppConfigValue } from "@/lib/app-config";
 import { privateRecordFields, resolveRecordScope } from "@/lib/record-scope";
 import {
   loadAttendeeConfig,
-  inferLink,
-  deriveNewClientFromAttendees,
   shouldRepairStaleCalendarCompanyLink,
 } from "@/lib/attendees";
+import { calendarNonClientKind } from "@/lib/attendee-linking";
+import { resolveCalendarBookingClient } from "@/lib/calendar-booking-client";
 import {
   attachOutreachMeeting,
   ensureOutreachCompany,
@@ -85,6 +85,7 @@ async function runCalendarSync(mode: CalendarSyncMode = "full") {
       scheduled_at: string;
       meeting_url: string | null;
       attendees: any[];
+      mayCreateClient: boolean;
     };
     const rows: Row[] = [];
     for (const ev of events) {
@@ -114,6 +115,7 @@ async function runCalendarSync(mode: CalendarSyncMode = "full") {
         scheduled_at: startIso,
         meeting_url: ev.meeting_url || meetingUrlOf(ev),
         attendees: atts,
+        mayCreateClient: Boolean(ev.start?.dateTime),
       });
     }
 
@@ -227,60 +229,6 @@ async function runCalendarSync(mode: CalendarSyncMode = "full") {
       rows.map((row) => row.attendees)
     );
 
-    // Resolve a new event's client: a matched client, the internal entity, or -
-    // when the guest list is all we have - a brand-new client created from the
-    // guest's WORK email (company name + website from the domain), added as
-    // standard so the plan has context from the first invite.
-    const resolveCompanyForEvent = async (
-      atts: any[],
-      title: string
-    ): Promise<string | null> => {
-      const eventContext = { title };
-      const link = inferLink(atts, attendeeConfig, eventContext);
-      if (link.companyId) return link.companyId;
-      if (link.isInternal) return null;
-      const spec = deriveNewClientFromAttendees(
-        atts,
-        attendeeConfig,
-        eventContext
-      );
-      if (!spec) return null;
-      const existingId = attendeeConfig.companyByDomain.get(spec.domain);
-      if (existingId) return existingId;
-      const { data: created } = await supabaseAdmin
-        .from("companies")
-        .insert({
-          ...privateRecordFields(scope),
-          name: spec.name,
-          domain: spec.domain,
-          website: spec.website,
-          profile: { auto_created_from: "calendar" },
-        })
-        .select("id")
-        .single();
-      const newId = (created as any)?.id as string | undefined;
-      if (!newId) return null;
-      attendeeConfig.companyByDomain.set(spec.domain, newId);
-      attendeeConfig.companyById?.set(newId, {
-        id: newId,
-        name: spec.name,
-        domain: spec.domain,
-        profile: { auto_created_from: "calendar" },
-      });
-      try {
-        await supabaseAdmin
-          .from("contacts")
-          .insert({
-            ...privateRecordFields(scope),
-            company_id: newId,
-            email: spec.email,
-          });
-      } catch {
-        /* the contact is best-effort */
-      }
-      return newId;
-    };
-
     const newRows = rows.filter((r) => !existing.has(r.external_id));
 
     // Titles alone (especially "Catch up") cannot identify a recurring client.
@@ -310,7 +258,8 @@ async function runCalendarSync(mode: CalendarSyncMode = "full") {
       outreachProspectId: string | null;
     }[] = [];
     for (const r of newRows) {
-      const outreachProspect = matchOutreachProspectForAttendees(
+      const nonClient = calendarNonClientKind(r, attendeeConfig);
+      const outreachProspect = nonClient ? null : matchOutreachProspectForAttendees(
         r.attendees,
         outreachByEmail
       );
@@ -322,7 +271,7 @@ async function runCalendarSync(mode: CalendarSyncMode = "full") {
       // auto-creating a second company from the same attendee domain.
       let company_id = outreachProspect
         ? outreachContext?.companyId || null
-        : await resolveCompanyForEvent(r.attendees, r.title);
+        : await resolveCalendarBookingClient(r, attendeeConfig, scope);
       let intent: string | null = null;
       if (outreachContext) intent = firstOutreachCallIntent(outreachContext);
       // Only fall back to inherited curation when the guest list gave us
@@ -332,7 +281,7 @@ async function runCalendarSync(mode: CalendarSyncMode = "full") {
         return !attendee.self && (attendeeConfig.ambiguousEmails?.has(email) ||
           attendeeConfig.ambiguousDomains?.has(email.split("@")[1] || ""));
       });
-      if (!company_id && !outreachProspect && !conflictingGuest) {
+      if (!company_id && !nonClient && !outreachProspect && !conflictingGuest) {
         company_id = inheritVerifiedCalendarCompany(
           r, priorCuratedCalls, new Set(attendeeConfig.companyById?.keys() || [])
         );
@@ -410,7 +359,8 @@ async function runCalendarSync(mode: CalendarSyncMode = "full") {
     for (const r of toUpdate) {
       // Existing calendar rows may pre-date the prospect import/reply. Re-run
       // the free attendee match so the daily sync repairs that handoff too.
-      const outreachProspect = matchOutreachProspectForAttendees(
+      const nonClient = calendarNonClientKind(r, attendeeConfig);
+      const outreachProspect = nonClient ? null : matchOutreachProspectForAttendees(
         r.attendees,
         outreachByEmail
       );
@@ -436,7 +386,7 @@ async function runCalendarSync(mode: CalendarSyncMode = "full") {
         ))
       )
         continue;
-      const companyId = await resolveCompanyForEvent(r.attendees, r.title);
+      const companyId = await resolveCalendarBookingClient(r, attendeeConfig, scope);
       if (companyId && companyId !== currentCompanyId)
         repairedCompany.set(r.external_id, companyId);
     }
@@ -475,8 +425,10 @@ async function runCalendarSync(mode: CalendarSyncMode = "full") {
       })
     ).length;
     const updateResults = await Promise.all(
-      toUpdate.map((r) =>
-        supabaseAdmin
+      toUpdate.map((r) => {
+        const currentCompany = existingCompany.get(r.external_id) || null;
+        const repaired = repairedCompany.has(r.external_id);
+        const query = supabaseAdmin
           .from("upcoming_calls")
           .update({
             scheduled_at: r.scheduled_at,
@@ -496,20 +448,25 @@ async function runCalendarSync(mode: CalendarSyncMode = "full") {
             ...(repairedCompany.has(r.external_id)
               ? {
                   company_id: repairedCompany.get(r.external_id),
-                  // Prep built against the placeholder is contaminated context,
-                  // not user curation. Clear it so the corrected client starts
-                  // from verified history instead of carrying the wrong person.
-                  intent: null,
-                  prep: null,
-                  prepped: false,
-                  workstream_id: null,
+                  // Only clear prep built for a proven wrong placeholder.
+                  // An initial attachment must not erase saved intent.
+                  ...(currentCompany ? {
+                    intent: null,
+                    prep: null,
+                    prepped: false,
+                    workstream_id: null,
+                  } : {}),
                 }
               : {}),
           })
           .eq("external_id", r.external_id)
           .eq("workspace_id", scope.workspaceId)
-          .eq("owner_id", scope.userId)
-      )
+          .eq("owner_id", scope.userId);
+        // A CRM user may link the call while calendar sync is running.
+        return !repaired ? query : currentCompany
+          ? query.eq("company_id", currentCompany)
+          : query.is("company_id", null);
+      })
     );
     for (const result of updateResults) {
       if (result.error) throw result.error;

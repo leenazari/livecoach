@@ -3,12 +3,13 @@ import * as leadContext from '../lib/call-lead-context.ts';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
-import { inferLink, deriveNewClientFromAttendees, shouldRepairStaleCalendarCompanyLink } from '../lib/attendee-linking.ts';
+import * as attendeeLinking from '../lib/attendee-linking.ts';
 import { cachedIntentForCalendarAttendee, inheritVerifiedCalendarCompany, verifiedCalendarGroupIntent } from '../lib/calendar-call-identity.ts';
 import { normaliseCompanyDomain } from '../lib/company-identity.ts';
 import { markOwnCalendarAttendees } from '../lib/calendar-subject.ts';
 
 const internalDomains = new Set(['ai13.com', 'interviewa.com', 'schoolofcoding.co.uk']);
+const { inferLink, deriveNewClientFromAttendees, shouldRepairStaleCalendarCompanyLink, calendarNonClientKind } = attendeeLinking;
 const school = { id: 'school', domain: 'schoolofcoding.co.uk', name: 'School of Coding', profile: {} };
 const internal = { id: 'internal', domain: 'interviewa.com', name: 'Interviewa', profile: { pipeline_exclusion: { active: true, reason: 'Internal company' } } };
 const config = {
@@ -29,6 +30,24 @@ assert.equal(inferLink([...guests, { email: 'buyer@external.test' }], config, ev
 assert.equal(inferLink([{ email: 'staff@interviewa.com' }, { email: 'buyer@external.test' }], config, event).companyId, null, 'Known internal staff contact cannot become an outside client');
 assert.equal(deriveNewClientFromAttendees([...guests, { email: 'buyer@external.test' }], config, event).domain, 'external.test');
 assert.equal(inferLink(guests, { ...config, companyByDomain: new Map(), companyById: new Map() }, event).companyId, null, 'No cross-account company fallback');
+
+const referral = {
+  title: 'Elmfield + AI fostering',
+  attendees: [{ email: 'host@ai13.com', self: true }, { email: 'advisor@referrer.test' },
+    { email: 'one@elmfieldcommunity.test' }, { email: 'two@elmfieldcommunity.test' },
+    { email: 'absent@other.test', responseStatus: 'declined' }],
+};
+const withReferrer = { ...config, contactEmailToCompany: new Map([['advisor@referrer.test', 'referrer']]) };
+assert.equal(deriveNewClientFromAttendees(referral.attendees, withReferrer, referral).domain, 'elmfieldcommunity.test');
+assert.equal(deriveNewClientFromAttendees(referral.attendees, withReferrer, { title: 'Catch up' }), null);
+assert.equal(deriveNewClientFromAttendees(referral.attendees, withReferrer, { title: 'Elmfield + Referrer' }), null);
+assert.equal(inferLink(referral.attendees, {
+  ...withReferrer, companyByDomain: new Map([['elmfieldcommunity.test', 'elmfield']]),
+}, referral).companyId, 'elmfield', 'A group ties at person level, not company level');
+for (const title of ['Daily Standup', 'December Board meeting Interviewa', 'Interview Interview + candidate@gmail.com']) {
+  assert.ok(calendarNonClientKind({ title, attendees: referral.attendees }));
+  assert.equal(deriveNewClientFromAttendees(referral.attendees.slice(2, 4), config, { title }), null);
+}
 
 const allowed = new Set(['school', 'internal']);
 const wrongPrior = { title: 'Catch up', attendees: [{ email: 'someone@interviewa.com' }], company_id: 'internal' };
@@ -66,7 +85,7 @@ async function loadConfigWith(errorTable) {
     contacts: [
       { email: 'shared@duplicate.test', company_id: 'one' },
       { email: 'shared@duplicate.test', company_id: 'two' },
-      { email: 'known@duplicate.test', company_id: 'one' },
+      { email: 'known@duplicate.test', company_id: 'one', alternate_emails: ['verified-alias@gmail.com'] },
     ],
   };
   const module = compile('../lib/attendees.ts', {
@@ -91,6 +110,7 @@ assert.equal(inferLink([{ email: 'shared@duplicate.test' }], ambiguous).companyI
 assert.equal(deriveNewClientFromAttendees([{ email: 'shared@duplicate.test' }], ambiguous), null);
 assert.equal(deriveNewClientFromAttendees([{ email: 'new@duplicate.test' }], ambiguous), null, 'Conflicting existing companies must not create another duplicate');
 assert.equal(inferLink([{ email: 'known@duplicate.test' }], ambiguous).companyId, 'one', 'An unambiguous exact contact can disambiguate a shared company domain');
+assert.equal(inferLink([{ email: 'verified-alias@gmail.com' }], ambiguous).companyId, 'one');
 
 // Execute the actual sync endpoint for two users. Query filters are applied by
 // the mock, not assumed, so missing owner/workspace constraints leak fixtures
@@ -107,29 +127,30 @@ async function runSync(owner) {
     { id: 'other-workspace', external_id: 'unknown', title: 'Unknown catch up', attendees: [{ email: 'person@gmail.com' }], company_id: 'private-other-workspace', scheduled_at: stamp, created_at: '2026-10-19', owner_id: owner, workspace_id: 'other-workspace' },
   ];
   const protectedBefore = JSON.stringify(upcoming.slice(-2));
-  const tables = { upcoming_calls: upcoming, companies: [{ ...school, profile: { next_call: { intent: 'Unbound old agenda' } } }], calendar_event_exclusions: [] };
+  const tables = { upcoming_calls: upcoming, companies: [{ ...school, profile: { next_call: { intent: 'Unbound old agenda' } } }], contacts: [], calendar_event_exclusions: [] };
   const reads = [];
   const db = { from(table) {
-    let where = [], write = null, projection = '';
+    let where = [], write = null, projection = '', single = false;
     const query = {
       select(fields) { projection = fields; return this; },
       eq(k,v) { where.push([k,v]); return this; },
       in(k,v) { where.push([k, new Set(v)]); return this; },
       is(k,v) { where.push([k,v]); return this; },
       order() { return this; }, limit() { return this; },
+      single() { single = true; return this; },
       insert(value) { write = { insert: value }; return this; },
       update(value) { write = { update: value }; return this; },
       then(resolve) {
         let data;
         if (write?.insert) {
-          data = (Array.isArray(write.insert) ? write.insert : [write.insert]).map((r,i) => ({ id: `inserted-${i}`, ...r }));
+          data = (Array.isArray(write.insert) ? write.insert : [write.insert]).map((r,i) => ({ id: `${table}-inserted-${tables[table].length + i}`, ...r }));
           tables[table].push(...data);
         } else {
           data = (tables[table] || []).filter(row => where.every(([k,v]) => v instanceof Set ? v.has(row[k]) : row[k] === v));
           if (write?.update) data.forEach(row => Object.assign(row, write.update));
         }
         reads.push({ table, where, projection });
-        return Promise.resolve(resolve({ data: structuredClone(data), error: null }));
+        return Promise.resolve(resolve({ data: structuredClone(single ? data[0] : data), error: null }));
       },
     };
     return query;
@@ -139,7 +160,18 @@ async function runSync(owner) {
     { id: 'new', ...event },
     { id: 'unknown', title: 'Unknown catch up', attendees: [{ email: 'host@ai13.com', self: true }, { email: 'person@gmail.com' }] },
     { id: 'repair', ...event }, { id: 'manual', ...event },
+    { id: 'new-group', ...referral }, { id: 'same-group', ...referral },
+    { id: 'board', ...referral, title: 'Board meeting' },
+    { id: 'candidate', ...referral, title: 'Internship interview' },
   ].map(e => ({ ...e, start: { dateTime: stamp }, meeting_url: 'https://meet.google.com/test-only' }));
+  const records = { resolveRecordScope: async () => scope, privateRecordFields: s => ({ owner_id: s.userId, workspace_id: s.workspaceId, visibility: 'private' }) };
+  const attendeeConfig = { ...config, companyById: new Map(config.companyById),
+    companyByDomain: new Map(config.companyByDomain), contactEmailToCompany: new Map(config.contactEmailToCompany) };
+  const calendarClient = compile('../lib/calendar-booking-client.ts', {
+    'server-only': {}, '@/lib/attendee-linking': attendeeLinking,
+    '@/lib/company-identity': { normaliseCompanyDomain },
+    '@/lib/record-scope': records, '@/lib/supabase': { supabaseAdmin: db },
+  });
   const endpoint = compile('../app/api/crm/calendar-sync/route.ts', {
     'next/server': { NextResponse },
     '@/lib/calendar-subject': { markOwnCalendarAttendees },
@@ -147,8 +179,10 @@ async function runSync(owner) {
     '@/lib/calendar-provider': { listConnectedCalendarSnapshot: async () => ({ source: 'google', provider: 'google', events: calendarEvents, complete: false }) },
     '@/lib/supabase': { supabaseAdmin: db, supabaseService: db },
     '@/lib/app-config': { setAppConfigValue: async () => {} },
-    '@/lib/record-scope': { resolveRecordScope: async () => scope, privateRecordFields: s => ({ owner_id: s.userId, workspace_id: s.workspaceId, visibility: 'private' }) },
-    '@/lib/attendees': { loadAttendeeConfig: async () => config, inferLink, deriveNewClientFromAttendees, shouldRepairStaleCalendarCompanyLink },
+    '@/lib/record-scope': records,
+    '@/lib/attendees': { loadAttendeeConfig: async () => attendeeConfig, shouldRepairStaleCalendarCompanyLink },
+    '@/lib/attendee-linking': attendeeLinking,
+    '@/lib/calendar-booking-client': calendarClient,
     '@/lib/outreach-crm': { loadOutreachProspectsForAttendees: async () => new Map(), matchOutreachProspectForAttendees: () => null },
     '@/lib/calendar-events': { isNonMeetingCalendarBlock: () => false },
     '@/lib/automation-accounts': {}, '@/lib/service-scope': {},
@@ -173,6 +207,14 @@ async function runSync(owner) {
   assert.equal(upcoming.find(r => r.id === 'repair').intent, null);
   assert.equal(upcoming.find(r => r.id === 'manual').intent, 'My explicit agenda');
   assert.equal(upcoming.find(r => r.id === 'manual').company_id, 'internal');
+  const groupCompany = tables.companies.find(r => r.domain === 'elmfieldcommunity.test');
+  assert.ok(groupCompany?.id);
+  assert.equal(upcoming.find(r => r.external_id === 'new-group').company_id, groupCompany.id);
+  assert.equal(upcoming.find(r => r.external_id === 'same-group').company_id, groupCompany.id);
+  assert.equal(tables.companies.length, 2, 'Create the client once at sync, before prep');
+  assert.deepEqual(tables.contacts.map(r => r.email).sort(), ['one@elmfieldcommunity.test', 'two@elmfieldcommunity.test']);
+  assert.ok(tables.contacts.every(r => r.company_id === groupCompany.id && r.owner_id === owner));
+  for (const key of ['board','candidate']) assert.equal(upcoming.find(r => r.external_id === key).company_id, null);
   assert.equal(JSON.stringify(upcoming.filter(r => r.id.startsWith('other-'))), protectedBefore);
   const history = reads.find(r => r.table === 'upcoming_calls' && r.projection.includes('created_at'));
   assert.ok(history.where.some(([k,v]) => k === 'owner_id' && v === owner));

@@ -4,6 +4,7 @@ import { isPrepEligibleCalendarEvent } from "@/lib/calendar-events";
 import { shouldShowUnrecordedScheduledCall } from "@/lib/call-list-recovery";
 import { crmBlockerPayload } from "@/lib/crm-blocker";
 import { requireRequestScope } from "@/lib/request-scope";
+import { calendarNonClientKind } from "@/lib/attendee-linking";
 
 export const runtime = "nodejs";
 // Without this, a no-arg GET() is statically optimised and Next caches the
@@ -57,24 +58,29 @@ export async function GET() {
     );
 
     const results = await Promise.all([
-      supabaseAdmin.from("companies").select("id, name"),
+      supabaseAdmin.from("companies").select("id, name").eq("workspace_id", account.workspaceId),
       supabaseAdmin
         .from("interview_summaries")
         .select("id, session_id, candidate, role, company_id, created_at, cost, ref")
+        .eq("workspace_id", account.workspaceId)
         .order("created_at", { ascending: false })
         .limit(500),
       supabaseAdmin
         .from("interview_sessions")
         .select(
-          "session_id, upcoming_id, candidate, role, company_id, created_at, updated_at, ended_at, transcript, total_cost, summary_attempts, summary_error"
+          "session_id, upcoming_id, candidate, role, call_type, company_id, created_at, updated_at, ended_at, transcript, total_cost, summary_attempts, summary_error"
         )
+        .eq("workspace_id", account.workspaceId)
         .gte("created_at", windowIso)
         .order("created_at", { ascending: false })
         .limit(500),
       supabaseAdmin
         .from("upcoming_calls")
-        .select("id, company_id, title, scheduled_at, completed_at")
+        .select("id, company_id, title, scheduled_at, completed_at, source, meeting_url, attendees")
+        .eq("workspace_id", account.workspaceId)
+        .eq("owner_id", account.userId)
         .gte("scheduled_at", windowIso)
+        .order("scheduled_at", { ascending: false })
         .limit(500),
       sharedSessionIds.length
         ? supabaseService
@@ -88,7 +94,7 @@ export async function GET() {
         ? supabaseService
             .from("interview_sessions")
             .select(
-              "session_id, upcoming_id, candidate, role, company_id, created_at, updated_at, ended_at, transcript, total_cost, summary_attempts, summary_error"
+              "session_id, upcoming_id, candidate, role, call_type, company_id, created_at, updated_at, ended_at, transcript, total_cost, summary_attempts, summary_error"
             )
             .eq("workspace_id", account.workspaceId)
             .in("session_id", sharedSessionIds)
@@ -149,6 +155,7 @@ export async function GET() {
       company_id: string | null;
       company: string | null;
       created_at: string;
+      ended_at: string | null;
       cost: number | string | null;
       ref: string | null;
       scored: boolean;
@@ -158,6 +165,7 @@ export async function GET() {
       attempts: number;
       error: string | null;
       needsClient: boolean;
+      nonClientKind: "internal" | "recruitment" | "calendar" | null;
       hasTranscript: boolean;
       sharedCall: boolean;
     };
@@ -185,36 +193,56 @@ export async function GET() {
     const lastSpeech = new Map<string, string>();
     const captureByRoom = new Map<string, string>();
     const endedRooms = new Set<string>();
+    const captureEndByRoom = new Map<string, string>();
     for (const row of recorded || []) {
       lastSpeech.set(row.session_id, row.last_speech_at);
       captureByRoom.set(row.session_id, row.capture_id);
-      if (row.ended_at) endedRooms.add(row.session_id);
+      if (row.ended_at) {
+        endedRooms.add(row.session_id);
+        captureEndByRoom.set(row.session_id, row.ended_at);
+      }
       transcriptSessionIds.add(row.session_id);
     }
 
+    const upcomingById = new Map((ups || []).map(u => [u.id, u]));
+    const sessionByRoom = new Map(allSessions.map(s => [s.session_id, s]));
+    const plannedFor = (s: any) => s?.upcoming_id ? upcomingById.get(s.upcoming_id) : undefined;
+    const classification = (session: any, candidate: unknown): Item["nonClientKind"] => {
+      if (["hiring", "recruitment", "internship"].includes(String(session?.call_type || "").toLowerCase())) return "recruitment";
+      return calendarNonClientKind(plannedFor(session) || { title: candidate });
+    };
+
     // 1. SCORECARDS.
-    const scored: Item[] = allCalls.map((c: any) => ({
+    const scored: Item[] = allCalls.map((c: any) => {
+      const session = sessionByRoom.get(c.session_id);
+      const companyId = c.company_id || session?.company_id || plannedFor(session)?.company_id || null;
+      const nonClientKind = classification(session, c.candidate);
+      const sharedCall = sharedSessionIds.includes(String(c.session_id || ""));
+      return ({
       id: c.id,
       candidate: c.candidate,
       role: c.role,
       company_id:
-        c.company_id && linkableCompanyIds.has(String(c.company_id))
-          ? c.company_id
+        companyId && linkableCompanyIds.has(String(companyId))
+          ? companyId
           : null,
-      company: nameOf(c.company_id || null),
+      company: nameOf(companyId),
       created_at: c.created_at,
+      ended_at: captureEndByRoom.get(c.session_id) || session?.ended_at || plannedFor(session)?.completed_at || null,
       cost: c.cost,
       ref: c.ref || null,
       scored: true,
       state: "scored",
       session_id: c.session_id || null,
-      upcoming_id: null,
+      upcoming_id: session?.upcoming_id || null,
       attempts: 0,
       error: null,
-      needsClient: !c.company_id,
+      needsClient: !companyId && !nonClientKind && !sharedCall,
+      nonClientKind,
       hasTranscript: !!c.session_id && transcriptSessionIds.has(c.session_id),
-      sharedCall: sharedSessionIds.includes(String(c.session_id || "")),
-    }));
+      sharedCall,
+      });
+    });
 
     const summarySessionIds = new Set(
       allCalls.map((c: any) => c.session_id).filter(Boolean)
@@ -245,16 +273,20 @@ export async function GET() {
           !stillLive && (s.summary_error || attempts >= 3)
             ? "failed"
             : "summarising";
+        const companyId = s.company_id || plannedFor(s)?.company_id || null;
+        const nonClientKind = classification(s, s.candidate);
+        const sharedCall = sharedSessionIds.includes(String(s.session_id || ""));
         return {
           id: `session:${s.session_id}`,
           candidate: s.candidate || "Untitled call",
           role: s.role || null,
           company_id:
-            s.company_id && linkableCompanyIds.has(String(s.company_id))
-              ? s.company_id
+            companyId && linkableCompanyIds.has(String(companyId))
+              ? companyId
               : null,
-          company: nameOf(s.company_id || null),
+          company: nameOf(companyId),
           created_at: s.ended_at || lastSpeech.get(s.session_id) || s.created_at,
+          ended_at: captureEndByRoom.get(s.session_id) || s.ended_at || plannedFor(s)?.completed_at || null,
           cost: s.total_cost ?? null,
           ref: null,
           scored: false,
@@ -263,9 +295,10 @@ export async function GET() {
           upcoming_id: s.upcoming_id || null,
           attempts,
           error: s.summary_error || null,
-          needsClient: !s.company_id,
+          needsClient: !companyId && !nonClientKind && !sharedCall,
+          nonClientKind,
           hasTranscript: true,
-          sharedCall: sharedSessionIds.includes(String(s.session_id || "")),
+          sharedCall,
         };
       });
 
@@ -316,13 +349,18 @@ export async function GET() {
         if (!past) return false;
         return !hasNearbyScore(u.company_id, schedMs || Date.parse(u.completed_at));
       })
-      .map((u: any) => ({
+      .map((u: any) => {
+        const nonClientKind = calendarNonClientKind(u) ||
+          (!u.meeting_url && !(Array.isArray(u.attendees) ? u.attendees : []).some((guest: any) => guest?.email && !guest.self) &&
+            ["google", "microsoft"].includes(u.source) ? "calendar" : null);
+        return ({
         id: `upcoming:${u.id}`,
         candidate: u.title || "Call",
         role: null,
         company_id: u.company_id || null,
         company: nameOf(u.company_id || null),
         created_at: u.completed_at || u.scheduled_at,
+        ended_at: null,
         cost: null,
         ref: null,
         scored: false,
@@ -331,10 +369,12 @@ export async function GET() {
         upcoming_id: u.id as string,
         attempts: 0,
         error: null,
-        needsClient: !u.company_id,
+        needsClient: !u.company_id && !nonClientKind,
+        nonClientKind,
         hasTranscript: false,
         sharedCall: false,
-      }));
+        });
+      });
 
     // Calendar reservations created before occurrence-specific rooms can
     // produce two private room IDs for the same physical recording. Display

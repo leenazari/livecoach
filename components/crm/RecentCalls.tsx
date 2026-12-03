@@ -20,6 +20,7 @@ type Call = {
   hasTranscript?: boolean;
   needsClient?: boolean;
   sharedCall?: boolean;
+  nonClientKind?: "internal" | "recruitment" | "calendar" | null;
 };
 
 const stateOf = (c: Call): CallState =>
@@ -109,8 +110,11 @@ export default function RecentCalls() {
       )
     );
     try {
-      await crmFetch(`/api/crm/calls/${encodeURIComponent(callId)}/assign`, {
-        method: "POST",
+      const upcoming = callId.startsWith("upcoming:");
+      const url = upcoming ? `/api/crm/upcoming/${encodeURIComponent(callId.slice(9))}`
+        : `/api/crm/calls/${encodeURIComponent(callId)}/assign`;
+      await crmFetch(url, {
+        method: upcoming ? "PATCH" : "POST",
         body: JSON.stringify({ companyId: c?.id || null }),
       });
     } catch {
@@ -245,6 +249,10 @@ export default function RecentCalls() {
                   <span className="rounded-full border border-sky/35 bg-sky/10 px-2.5 py-1 font-mono text-[0.56rem] text-sky">
                     {c.company} · shared call
                   </span>
+                ) : c.nonClientKind ? (
+                  <span className="text-xs text-muted">{c.nonClientKind === "internal" ? "Internal" : c.nonClientKind === "recruitment" ? "Recruitment" : "Calendar entry"}</span>
+                ) : c.sharedCall || c.needsClient === false ? (
+                  <span className="text-xs text-muted">{c.sharedCall ? "Shared call" : "Client linked"}</span>
                 ) : assigningId === c.id ? (
                   <CompanyLinkPicker value={null} onChange={(v) => assign(c.id, v)} />
                 ) : (
