@@ -91,6 +91,7 @@ const route = load("app/api/interview/summary-status/route.ts", name => {
   if (name.endsWith("supabase")) return { supabaseAdmin: database(false), supabaseService: database(true) };
   if (name.endsWith("call-summary-freshness")) return freshness;
   if (name.endsWith("call-processing-status")) return { callProcessingStatus };
+  if (name.endsWith("late-call-restart")) return load("lib/late-call-restart.ts", dependency => load(`lib/${dependency.replace(/^\.\//, "")}`));
   if (name.endsWith("crm-blocker")) return { crmBlockerPayload };
   throw new Error(`Unexpected status dependency ${name}`);
 });
@@ -160,18 +161,40 @@ for (const table of ["interview_sessions", "interview_summaries", "meet_capture_
 reset(); rows.meet_utterances = []; rows.meet_bots[0].status = "left"; rows.meet_bots[0].ended_at = ago(0);
 assert.equal((await (await route.GET(request())).json()).phase, "empty");
 assert.equal((await route.GET(request(""))).status, 400);
+const bookingId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const { scheduledCallSessionId } = load("lib/scheduled-call-session.ts");
+const booking = { id: bookingId, scheduled_at: ago(14), completed_at: null, meeting_url: "https://meet.google.com/abc-defg-hij", owner_id: scope.userId, workspace_id: scope.workspaceId };
+const lateRoom = scheduledCallSessionId(bookingId, booking.scheduled_at);
+rows.upcoming_calls = [booking];
+Object.assign(rows.interview_sessions[0], { upcoming_id: bookingId, session_id: lateRoom });
+Object.assign(rows.meet_capture_subscribers[0], { upcoming_id: bookingId, session_id: lateRoom, status: "ended" });
+data = await (await route.GET(request(lateRoom))).json();
+assert.equal(data.restartUpcomingId, bookingId, "Verified empty late booking can reopen its exact room");
+assert.doesNotMatch(JSON.stringify(data), /meet.google.com|bot-a/, "The read-only restart link leaks neither meeting URL nor provider ID");
+rows.meet_utterances.push({ bot_id: "bot-a", workspace_id: scope.workspaceId, created_at: ago(0) });
+assert.equal((await (await route.GET(request(lateRoom))).json()).restartUpcomingId, null, "Saved speech always wins");
+rows.meet_utterances = [];
+booking.scheduled_at = ago(9);
+assert.equal((await (await route.GET(request(lateRoom))).json()).restartUpcomingId, null, "Rescheduled meeting cannot reopen the earlier attempt");
+booking.scheduled_at = ago(14);
+booking.completed_at = ago(0);
+assert.equal((await (await route.GET(request(lateRoom))).json()).restartUpcomingId, null, "A meeting explicitly marked done stays closed");
 
 // Execute the actual scheduled-call preflight, including a missing completion
 // marker, rather than testing only a parallel implementation of navigation.
 const callPage = read("app/call/page.tsx");
 const preflight = callPage.slice(callPage.indexOf("// Completion can lag"), callPage.indexOf("          setRoom(occurrenceRoom);"));
-const preflightRun = new Function("call", "occurrenceRoom", "fetch", "router", `return (async () => { ${preflight}\nreturn 'continue'; })();`);
+const preflightRun = new Function("call", "occurrenceRoom", "fetch", "router", "upcoming", "setRestartNotetaker", `return (async () => { const captureRestart = setRestartNotetaker || (() => {}); setRestartNotetaker = captureRestart; ${preflight}\nreturn 'continue'; })();`);
 const past = { scheduled_at: ago(20), completed_at: null };
 for (const phase of ["finalising", "summarising", "retrying", "attention", "empty"]) {
   const destinations = [];
   await preflightRun(past, "lc-alpha", async () => Response.json({ state: "processing", phase, endedAt: ago(1) }), { replace: url => destinations.push(url) });
   assert.deepEqual(destinations, ["/crm/calls/processing?sessionId=lc-alpha"]);
 }
+let restartAvailable;
+assert.equal(await preflightRun(past, lateRoom, async () => Response.json({ state: "processing", phase: "empty", restartUpcomingId: bookingId }),
+  { replace: () => assert.fail("A no-show should reopen its live workspace") }, bookingId, value => { restartAvailable = value; }), "continue");
+assert.equal(restartAvailable, true);
 let destinations = [];
 await preflightRun(past, "lc-alpha", async () => Response.json({ state: "ready", summaryId: "saved-recap" }), { replace: url => destinations.push(url) });
 assert.deepEqual(destinations, ["/crm/calls/saved-recap"]);
@@ -250,6 +273,11 @@ assert.deepEqual(ready, ["alice-summary"], "A response from a previously opened 
 assert.match(document.querySelector("a[download]").getAttribute("href"), /lc-new/);
 api = async () => ({ state: "processing", phase: "empty", hasTranscript: false });
 await focus(); assert.match(document.body.textContent, /without a saved transcript/); assert.equal(document.querySelector("a[download]"), null);
+api = async () => ({ state: "processing", phase: "empty", hasTranscript: false, restartUpcomingId: bookingId });
+await focus();
+const reopen = [...document.querySelectorAll("a")].find(a => a.textContent === "Reopen call to restart notetaker");
+assert.equal(reopen?.getAttribute("href"), `/call?upcoming=${bookingId}`);
+assert.equal(calls.filter(call => call.options?.method === "POST").length, 2, "Showing the late call link sends no bot");
 api = async () => { const error = new Error("Not created yet"); error.status = 404; throw error; };
 await render("lc-future", { hideAwaiting: true }); assert.equal(document.getElementById("root").textContent, "", "An unstarted future call does not display a false recording warning");
 await act(async () => root.unmount());

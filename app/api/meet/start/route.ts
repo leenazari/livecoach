@@ -6,6 +6,8 @@ import { PRECALL_LEAD_MS, precallJoinAt, precallScheduleAction } from "@/lib/pre
 import { getPrecallLeadMs } from "@/lib/precall-preferences";
 import { currentRecallBotState } from "@/lib/recall-bot-status";
 import { captureAdmissionTimeouts } from "@/lib/call-capture-lifecycle";
+import { isCurrentRestartBooking } from "@/lib/late-call-restart";
+import { clearOldEmptyCallEnd, loadEmptyRestartCapture } from "@/lib/meet-empty-restart";
 import {
   alignSharedNotetakerTime,
   claimManualNotetakerDispatch,
@@ -212,6 +214,8 @@ async function attachSubscriber(input: {
 }
 
 export async function POST(req: NextRequest) {
+  let emptyRestartClaim: Parameters<typeof releaseManualNotetakerDispatch>[0] | null = null;
+  let providerOutcomeUncertain = false;
   let pendingManualReplacement: {
     workspaceId: string;
     reservation: ManualReplacementReservation;
@@ -230,8 +234,9 @@ export async function POST(req: NextRequest) {
   };
   try {
     const accountScope = await resolveRecordScope();
-    const { meetingUrl, sessionId, upcomingId, autoStart } = await req.json();
+    const { meetingUrl, sessionId, upcomingId, autoStart, restartEmpty } = await req.json();
     const automaticDispatch = autoStart === true;
+    const requestedRestart = restartEmpty === true;
     if (!validMeetingUrl(meetingUrl) || !validMeetSessionId(sessionId)) {
       return NextResponse.json(
         { error: "A supported meeting link and LiveCoach session are required" },
@@ -249,6 +254,9 @@ export async function POST(req: NextRequest) {
         { error: "Automatic dispatch requires an owned calendar call" },
         { status: 400 }
       );
+    }
+    if (requestedRestart && (automaticDispatch || !upcomingId)) {
+      return NextResponse.json({ error: "Restart the notetaker from the open call." }, { status: 400 });
     }
 
     // Membership is not a CRM record table. The scoped CRM client intentionally
@@ -295,6 +303,7 @@ export async function POST(req: NextRequest) {
     let verifiedScheduledAt: string | null = null;
     let sharedInstanceKey: string | null = null;
     let sharedOccurrence: SharedCalendarOccurrence | null = null;
+    let emptyRestart: Awaited<ReturnType<typeof loadEmptyRestartCapture>> = null;
     if (upcomingId) {
       // A meeting URL alone never grants another person's transcript. RLS must
       // first prove that this exact synced occurrence belongs to this account.
@@ -316,6 +325,15 @@ export async function POST(req: NextRequest) {
       }
       verifiedUpcomingId = call.id;
       verifiedScheduledAt = call.scheduled_at;
+      if (requestedRestart) {
+        if (!isCurrentRestartBooking(call, sessionId, now.getTime()) || !meetingUrlsMatch(call.meeting_url, meetingUrl)) {
+          return NextResponse.json({ error: "This booking or its meeting link changed. Open the current meeting from Calls before restarting.", code: "late_booking_changed" }, { status: 409 });
+        }
+        emptyRestart = await loadEmptyRestartCapture(accountScope, call.id, sessionId);
+        if (!emptyRestart) {
+          return NextResponse.json({ error: "The saved call status changed. Reopen the call to check for a live notetaker or a recording before trying again.", code: "late_capture_changed" }, { status: 409 });
+        }
+      }
       if (automaticDispatch && (
         !meetingUrlsMatch(call.meeting_url, meetingUrl) ||
         precallScheduleAction({
@@ -939,13 +957,43 @@ export async function POST(req: NextRequest) {
       },
     };
 
+    if (emptyRestart && verifiedUpcomingId) {
+      const claim = await claimManualNotetakerDispatch({
+        workspaceId: accountScope.workspaceId, capture: emptyRestart.capture, captureStatus: "left",
+      });
+      if (!claim) {
+        return NextResponse.json({ error: "A restart for this call is already in progress. Reopen the call to check the notetaker.", code: "late_restart_in_progress" }, { status: 409 });
+      }
+      emptyRestartClaim = {
+        workspaceId: accountScope.workspaceId, captureId: emptyRestart.capture.id,
+        botId: emptyRestart.capture.bot_id, claimedAt: claim, captureStatus: "left",
+      };
+      const [latest, currentBooking] = await Promise.all([
+        loadEmptyRestartCapture(accountScope, verifiedUpcomingId, sessionId),
+        supabaseAdmin.from("upcoming_calls").select("id,scheduled_at,completed_at,meeting_url")
+          .eq("workspace_id", accountScope.workspaceId).eq("owner_id", accountScope.userId)
+          .eq("id", verifiedUpcomingId).maybeSingle(),
+      ]);
+      if (currentBooking.error) throw currentBooking.error;
+      if (!currentBooking.data || !isCurrentRestartBooking(currentBooking.data, sessionId) ||
+          !meetingUrlsMatch(currentBooking.data.meeting_url, meetingUrl)) {
+        return NextResponse.json({ error: "The calendar booking changed. Open the current meeting from Calls before restarting.", code: "late_booking_changed" }, { status: 409 });
+      }
+      if (latest?.capture.id !== emptyRestart.capture.id) {
+        return NextResponse.json({ error: "The recording status changed before the notetaker could restart. Reopen this call to check it.", code: "late_capture_changed" }, { status: 409 });
+      }
+      emptyRestart = latest;
+      providerOutcomeUncertain = true;
+    }
     const res = await recallRequest(endpoint, key, {
       method: "POST",
       body: JSON.stringify(body),
+      ...(requestedRestart ? { signal: AbortSignal.timeout(15000) } : {}),
     });
 
     const raw = await res.text();
     if (!res.ok) {
+      if (res.status < 500) providerOutcomeUncertain = false;
       await releasePendingManualReplacement();
       return NextResponse.json(
         {
@@ -961,6 +1009,7 @@ export async function POST(req: NextRequest) {
       await releasePendingManualReplacement();
       throw new Error("Recall returned a bot without an identifier");
     }
+    providerOutcomeUncertain = false; // The tracked provider request can now be reconciled.
 
     // A bot without a scoped database record cannot be stopped safely and its
     // transcript cannot be assigned safely. Remove it immediately on failure.
@@ -1136,6 +1185,12 @@ export async function POST(req: NextRequest) {
           manualReplacement?.owner_id || accountScope.userId,
       });
     }
+    if (emptyRestart && verifiedUpcomingId && insertedCapture?.id) {
+      // The same calendar occurrence stays open. Clear only the old empty
+      // attempt's end marker, never any transcript or saved prep.
+      await clearOldEmptyCallEnd(accountScope, sessionId, verifiedUpcomingId, emptyRestart.session)
+        .catch(() => console.error("Restarted notetaker saved; resetting the older call end was not confirmed"));
+    }
 
     return NextResponse.json(
       {
@@ -1166,5 +1221,10 @@ export async function POST(req: NextRequest) {
       { error: "The notetaker could not be scheduled or connected. Your calendar event is still saved. Open the call to check its notetaker status before retrying.", code: "notetaker_start_failed" },
       { status: 500 }
     );
+  } finally {
+    if (emptyRestartClaim && !providerOutcomeUncertain) {
+      await releaseManualNotetakerDispatch(emptyRestartClaim)
+        .catch(() => console.error("Could not release the late notetaker restart claim"));
+    }
   }
 }

@@ -4,6 +4,7 @@ import { supabaseAdmin, supabaseService } from "@/lib/supabase";
 import { callSummaryIsCurrent } from "@/lib/call-summary-freshness";
 import { callProcessingStatus } from "@/lib/call-processing-status";
 import { crmBlockerPayload } from "@/lib/crm-blocker";
+import { isCurrentRestartBooking } from "@/lib/late-call-restart";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,7 +30,7 @@ export async function GET(req: NextRequest) {
           .maybeSingle(),
         supabaseAdmin
           .from("interview_sessions")
-          .select("session_id,transcript,ended_at,summary_attempts,summary_error,summary_last_try")
+          .select("session_id,upcoming_id,transcript,ended_at,summary_attempts,summary_error,summary_last_try")
           .eq("workspace_id", accountScope.workspaceId)
           .eq("owner_id", accountScope.userId)
           .eq("session_id", sessionId)
@@ -50,7 +51,7 @@ export async function GET(req: NextRequest) {
     // in session.transcript. Read only metadata, through this user's exact
     // subscription. No provider request, transcript copy or AI work on a poll.
     const { data: subscription, error: subscriptionError } = await supabaseAdmin
-      .from("meet_capture_subscribers").select("capture_id")
+      .from("meet_capture_subscribers").select("capture_id,upcoming_id,status")
       .eq("workspace_id", accountScope.workspaceId).eq("owner_id", accountScope.userId)
       .eq("session_id", sessionId).maybeSingle();
     if (subscriptionError) throw subscriptionError;
@@ -75,10 +76,21 @@ export async function GET(req: NextRequest) {
       lastTranscriptAt, attempts: session.summary_attempts,
       lastTryAt: session.summary_last_try, failed: !!session.summary_error,
     });
+    let restartUpcomingId: string | null = null;
+    if (progress.phase === "empty" && !summary && captureEndedAt &&
+        subscription?.status === "ended" && session.upcoming_id && subscription.upcoming_id === session.upcoming_id) {
+      const { data: booking, error: bookingError } = await supabaseAdmin.from("upcoming_calls")
+        .select("id,scheduled_at,completed_at,meeting_url")
+        .eq("workspace_id", accountScope.workspaceId).eq("owner_id", accountScope.userId)
+        .eq("id", session.upcoming_id).maybeSingle();
+      if (bookingError) throw bookingError;
+      if (booking && isCurrentRestartBooking(booking, sessionId)) restartUpcomingId = booking.id;
+    }
     return NextResponse.json(
       {
         state: session.summary_error ? "retrying" : "processing",
         ...progress,
+        restartUpcomingId,
         attempts: Number(session.summary_attempts || 0),
         error: session.summary_error ? "The summary did not finish. Automatic recovery is scheduled." : null,
         lastTryAt: session.summary_last_try || null,

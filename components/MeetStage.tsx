@@ -26,6 +26,7 @@ type Props = {
   // Incremented by the parent when the user presses the single Start call
   // action. This lets one button start the workspace and send the notetaker.
   startRequest?: number;
+  restartEmptyCapture?: boolean;
   // Uses the parent's canonical end-and-summary path. The Meet component only
   // decides that five quiet minutes have elapsed after real speech began.
   onSilenceTimeout: () => void;
@@ -104,6 +105,7 @@ export default function MeetStage({
   onMeetingUrlChange,
   upcomingId = null,
   startRequest = 0,
+  restartEmptyCapture = false,
   onSilenceTimeout,
 }: Props) {
   const [meetingUrlInternal, setMeetingUrlInternal] = useState("");
@@ -159,6 +161,7 @@ export default function MeetStage({
   const connectionAttemptRef = useRef(0);
   const botIdRef = useRef(""); // synchronous mirror of botId (closures + retry)
   const streamAccessRef = useRef<StreamAccess | null>(null);
+  const [streamRevision, setStreamRevision] = useState(0);
   const accessPromiseRef = useRef<Promise<StreamAccess> | null>(null);
   const coachHintsRef = useRef<string[]>([]);
   const teamHintsRef = useRef<string[]>([]);
@@ -352,7 +355,7 @@ export default function MeetStage({
       })
       .then(async (response) => {
         const data = await response.json();
-        if (roomRef.current !== room) {
+        if (roomRef.current !== room || accessPromiseRef.current !== request) {
           throw new Error("The call room changed while access was loading");
         }
         if (
@@ -385,7 +388,7 @@ export default function MeetStage({
         return access;
       })
       .finally(() => {
-        if (roomRef.current === room) accessPromiseRef.current = null;
+        if (accessPromiseRef.current === request) accessPromiseRef.current = null;
       });
     accessPromiseRef.current = request;
     return request;
@@ -519,7 +522,7 @@ export default function MeetStage({
         }
       }
     };
-  }, [connect, streamReady]);
+  }, [connect, streamReady, streamRevision]);
 
   const wsConnected = wsState === "on";
   useEffect(() => {
@@ -603,11 +606,12 @@ export default function MeetStage({
     };
   }, [botId, transcribing, wsState, deliverBackfill]);
 
-  const sendBot = useCallback(async () => {
+  const sendBot = useCallback(async (restartEmpty = false) => {
     // Guard against a double-tap firing two bots: `disabled` only updates on the
     // next render, so a fast second click can slip through before React catches
     // up. The ref blocks it synchronously, and we never send if a bot is live.
-    if (recovering || recoveryBlocked || !meetingUrl.trim() || botIdRef.current || sendingRef.current) return;
+    if (recovering || recoveryBlocked || !meetingUrl.trim() || sendingRef.current ||
+        (botIdRef.current && !(restartEmpty && captureTerminalRef.current))) return;
     sendingRef.current = true;
     setStatus("sending bot...");
     try {
@@ -618,6 +622,7 @@ export default function MeetStage({
           meetingUrl: meetingUrl.trim(),
           sessionId: room,
           upcomingId,
+          ...(restartEmpty ? { restartEmpty: true } : {}),
         }),
       });
       const d = await r.json();
@@ -660,7 +665,14 @@ export default function MeetStage({
             : "notetaker requested for both private coaching sessions"
           : "bot requested, waiting for it to join"
       );
-      if (wsState !== "on") connect();
+      if (restartEmpty) {
+        // The ended attempt's access token was revoked. Use the existing
+        // stream-ready effect to connect with the replacement subscription.
+        streamAccessRef.current = null;
+        accessPromiseRef.current = null;
+        setStreamReady(true);
+        setStreamRevision(revision => revision + 1);
+      } else if (wsState !== "on") connect();
       if (d.sharedCapture) void deliverBackfill();
       // Transcript is the strongest proof that capture is healthy. The provider
       // status poll below identifies whether a silent bot is still launching,
@@ -821,13 +833,17 @@ export default function MeetStage({
     if (recovering || recoveryBlocked) return;
     if (!startRequest || startRequest === handledStartRequestRef.current) return;
     handledStartRequestRef.current = startRequest;
-    sendBot();
-  }, [recovering, recoveryBlocked, startRequest, sendBot]);
+    void sendBot(restartEmptyCapture);
+  }, [recovering, recoveryBlocked, startRequest, sendBot, restartEmptyCapture]);
 
   // Retry: stop the (non-joined) bot and send a fresh one. Forces the synchronous
   // botId mirror clear so the re-send isn't blocked by the in-flight guard.
   async function retryBot() {
     if (recoveryBlocked || retryInProgressRef.current) return;
+    if (restartEmptyCapture) {
+      await sendBot(true);
+      return;
+    }
     retryInProgressRef.current = true;
     if (!(await stopBot())) {
       retryInProgressRef.current = false;
@@ -967,7 +983,7 @@ export default function MeetStage({
           className="min-w-0 w-full flex-1 rounded-lg border border-edge bg-ink/60 px-3 py-2 font-mono text-sm text-bone"
         />
         <button
-          onClick={sendBot}
+          onClick={() => void sendBot(restartEmptyCapture)}
           disabled={recovering || recoveryBlocked || !meetingUrl.trim() || !!botId || status === "sending bot..."}
           title={
             recoveryBlocked
@@ -1080,7 +1096,7 @@ export default function MeetStage({
             onClick={retryBot}
             className="mt-2 rounded-full border border-rust/60 px-2.5 py-0.5 font-mono text-[0.58rem] uppercase tracking-wider text-rust transition hover:bg-rust hover:text-ink"
           >
-            retry bot
+            {restartEmptyCapture ? "Restart notetaker" : "retry bot"}
           </button>
         </div>
       )}
@@ -1092,7 +1108,7 @@ export default function MeetStage({
             onClick={retryBot}
             className="ml-2 rounded-full border border-edge px-2.5 py-0.5 font-mono text-[0.58rem] uppercase tracking-wider text-bone transition hover:border-amber/60 hover:text-amber"
           >
-            retry bot
+            {restartEmptyCapture ? "Restart notetaker" : "retry bot"}
           </button>
         </div>
       )}

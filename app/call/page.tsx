@@ -329,6 +329,7 @@ export default function CallPage() {
   const [source, setSource] = useState<"inapp" | "meet">("inapp");
   const [meetingUrl, setMeetingUrl] = useState("");
   const [botStartRequest, setBotStartRequest] = useState(0);
+  const [restartNotetaker, setRestartNotetaker] = useState(false);
   const [launchRequested, setLaunchRequested] = useState(false);
   const [upcomingId, setUpcomingId] = useState<string | null>(null);
   const [expandSetup, setExpandSetup] = useState(false);
@@ -1335,7 +1336,10 @@ export default function CallPage() {
               router.replace(`/crm/calls/${encodeURIComponent(result.summaryId)}`);
               return;
             }
-            if (["finalising", "summarising", "retrying", "empty"].includes(result?.phase) ||
+            const canRestart = result?.phase === "empty" && !!result.restartUpcomingId && result.restartUpcomingId === upcoming;
+            setRestartNotetaker(canRestart);
+            if (["finalising", "summarising", "retrying"].includes(result?.phase) ||
+                (result?.phase === "empty" && !canRestart) ||
                 (result?.phase === "attention" && (result?.endedAt || result?.attempts > 0)) ||
                 (call.completed_at && (result?.hasTranscript || result?.attempts > 0))) {
               router.replace(`/crm/calls/processing?sessionId=${encodeURIComponent(occurrenceRoom)}`);
@@ -2662,23 +2666,22 @@ export default function CallPage() {
     if (Number.isFinite(providerStart)) callStartedAtRef.current = providerStart;
     if (!state.terminal) {
       callEndedAtRef.current = null;
+      setRestartNotetaker(false);
       return;
     }
     const providerEnd = Date.parse(state.endedAt || "");
-    // Returning after the meeting is not a new live call. Show the durable
-    // processing view while the existing recovery job finishes its recap.
-    if (!callLiveRef.current) {
-      router.replace(`/crm/calls/processing?sessionId=${encodeURIComponent(sessionId)}`);
-    }
+    // A terminal bot is not proof that the scheduled meeting took place.
+    // Keep the workspace open until the saved speech check finishes.
     callEndedAtRef.current = Number.isFinite(providerEnd) ? Math.min(providerEnd, Date.now()) : Date.now();
     callLiveRef.current = false;
     setCallLive(false);
+    setCueFull(false);
     cueAbortRef.current?.abort();
     setCost(estimateCost(captureElapsedSeconds(callStartedAtRef.current, callEndedAtRef.current), 0, {
       deepgramStreams: 0, transport: "recall", aiUsd: aiUsdRef.current,
     }));
     setStatus(state.message);
-  }, [room, router]);
+  }, [room]);
 
   // Manual starts open the actual meeting and LiveCoach together. Keeping
   // window.open in this click handler is essential because browsers block
@@ -2694,6 +2697,10 @@ export default function CallPage() {
       setStatus("load the scheduled call details before starting");
       return;
     }
+    if (restartNotetaker && source === "meet") {
+      setBotStartRequest(request => request + 1);
+      return;
+    }
     if (source === "meet") {
       const url = meetingUrl.trim();
       if (!validMeetingUrl(url)) {
@@ -2705,7 +2712,7 @@ export default function CallPage() {
       setStatus("meeting opened - starting LiveCoach and requesting your notetaker");
     }
     goLive();
-  }, [source, meetingUrl, goLive, ended, callEntryState]);
+  }, [source, meetingUrl, goLive, ended, callEntryState, restartNotetaker]);
 
   // Dashboard and Prep starts have already opened the meeting in their direct
   // click handler. Once this exact scheduled call is hydrated, start its
@@ -2723,9 +2730,13 @@ export default function CallPage() {
       return;
     autoLaunchHandledRef.current = true;
     setLaunchRequested(false);
+    if (restartNotetaker) {
+      setBotStartRequest(request => request + 1);
+      return;
+    }
     setStatus("meeting opened - starting LiveCoach and requesting your notetaker");
     goLive();
-  }, [launchRequested, upcomingId, source, meetingUrl, goLive, callEntryState]);
+  }, [launchRequested, upcomingId, source, meetingUrl, goLive, callEntryState, restartNotetaker]);
 
   // Keep the ref pointed at the latest goLive so the transcript funnel can call
   // it without taking goLive as a dependency (which would re-create the funnel).
@@ -5066,13 +5077,26 @@ export default function CallPage() {
               onCandidateTurnEnd={handleCandidateTurnEnd}
               onSessionRecovered={resumeExistingSession}
               onCaptureState={receiveCaptureState}
-              onCaptureEnded={(sessionId) => {
-                if (sessionId === room) void endAndSummarise();
+              onCaptureEnded={async (sessionId) => {
+                if (sessionId !== room) return;
+                if (upcomingId && !linesRef.current.some(line => line.text.trim())) {
+                  const result = await fetch(`/api/interview/summary-status?sessionId=${encodeURIComponent(sessionId)}`, {
+                    cache: "no-store", signal: AbortSignal.timeout(10000),
+                  }).then(response => response.ok ? response.json() : null).catch(() => null);
+                  if (result?.phase === "empty" && result.restartUpcomingId === upcomingId &&
+                      !callLiveRef.current && upcomingIdRef.current === upcomingId) {
+                    setRestartNotetaker(true);
+                    setStatus("The notetaker left without capturing speech. Restart it if the meeting is running.");
+                    return;
+                  }
+                }
+                if (!callLiveRef.current) void endAndSummarise();
               }}
               meetingUrl={meetingUrl}
               onMeetingUrlChange={setMeetingUrl}
               upcomingId={upcomingId}
               startRequest={botStartRequest}
+              restartEmptyCapture={restartNotetaker}
               onSilenceTimeout={() => {
                 setStatus(
                   "five minutes of silence detected - ending and summarising"
@@ -5709,6 +5733,7 @@ export default function CallPage() {
                   ? "Call unavailable"
                   : callEntryState === "loading"
                   ? "Loading call details"
+                  : restartNotetaker ? "Notetaker left before recording"
                   : planStage === "none" ? "Ready to start" : "Plan ready"}
               </p>
               <p className="mt-1 font-sans text-xs leading-5 text-bone/85 sm:text-sm">
@@ -5720,6 +5745,8 @@ export default function CallPage() {
                   ? "Reopen this meeting from your calls list to verify access. No new call has been started."
                   : callEntryState === "loading"
                   ? "Checking the scheduled call. You will not need to wait for AI preparation."
+                  : restartNotetaker
+                  ? "If the meeting is running, send the notetaker back to the same call."
                   : planStage === "none"
                   ? "Focus is optional. Start now and use live coaching, then add focus if you want."
                   : planStage === "focus"
@@ -5770,7 +5797,7 @@ export default function CallPage() {
                     disabled={callEntryState !== "ready"}
                     className="min-h-11 min-w-0 flex-1 rounded-xl border border-sage/60 bg-sage/20 px-3 py-2.5 sm:px-6 font-mono text-[0.68rem] uppercase tracking-wider text-sage transition hover:bg-sage/30 disabled:cursor-not-allowed disabled:opacity-40 sm:flex-none"
                   >
-                    {source === "meet" ? "Open meeting + start" : "Start call"} {"\u25B8"}
+                    {restartNotetaker && source === "meet" ? "Restart notetaker" : source === "meet" ? "Open meeting + start" : "Start call"} {"\u25B8"}
                   </button>
                 </>
               )}
