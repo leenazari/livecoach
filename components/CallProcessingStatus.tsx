@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { crmFetch } from "@/lib/crm";
 import type { CallProcessingPhase } from "@/lib/call-processing-status";
 
-type Status = { state: string; phase?: CallProcessingPhase; summaryId?: string; hasTranscript?: boolean; canRetry?: boolean };
+type Status = { state: string; phase?: CallProcessingPhase; summaryId?: string; hasTranscript?: boolean; canRetry?: boolean; restartUpcomingId?: string | null };
 const copy: Record<CallProcessingPhase, [string, string]> = {
   awaiting_call: ["No captured speech yet", "LiveCoach has not received a transcript for this call. A calendar entry alone does not mean it was recorded."],
   capturing: ["Transcript is being captured", "Saved speech is available. The notetaker has not yet confirmed that recording has ended. The recap will follow once the call finishes."],
@@ -73,6 +73,8 @@ export default function CallProcessingStatus({ sessionId, onReady, hideAwaiting 
   const [title, description] = current.error
     ? ["Call status could not be checked", current.error]
     : data?.state === "ready" ? ["Your recap is ready", "Opening the saved call summary…"]
+    : phase === "empty" && data?.restartUpcomingId
+      ? ["Notetaker left before capturing speech", "If the meeting started late, reopen the original call and restart the notetaker. The calendar booking is unchanged."]
     : phase ? copy[phase] : ["Checking your saved call", "Checking the transcript and summary status. You do not need to start another call."];
   const spinning = !current.error && (!data || ["finalising", "summarising"].includes(phase || ""));
   return <section role="status" aria-live="polite" aria-label="Call recording and summary status" className="my-5 rounded-2xl border border-amber/40 bg-panel p-5 sm:p-7">
@@ -83,6 +85,10 @@ export default function CallProcessingStatus({ sessionId, onReady, hideAwaiting 
     <p className="mt-3 text-sm text-muted">You can leave this screen and continue working. Checking this status does not generate another summary.</p>
     <div className="mt-5 flex flex-wrap gap-3">
       <Link href="/crm/calls" className="rounded-xl border border-edge px-4 py-3 text-sm text-bone">Continue to Calls</Link>
+      {!hideAwaiting && phase === "empty" && data?.restartUpcomingId && (
+        <Link href={`/call?upcoming=${encodeURIComponent(data.restartUpcomingId)}`}
+          className="rounded-xl border border-sage/60 px-4 py-3 text-sm text-sage">Reopen call to restart notetaker</Link>
+      )}
       {data?.hasTranscript && <a download href={`/api/crm/calls/${encodeURIComponent(`session:${sessionId}`)}/transcript`} className="rounded-xl border border-sage/50 px-4 py-3 text-sm text-sage">Download transcript</a>}
       <button type="button" onClick={() => setRevision(value => value + 1)} className="rounded-xl border border-edge px-4 py-3 text-sm text-bone">Check again</button>
       {data?.canRetry && <button type="button" disabled={retrying} className="rounded-xl border border-amber/60 px-4 py-3 text-sm text-amber disabled:opacity-50" onClick={async () => {

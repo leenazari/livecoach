@@ -90,6 +90,7 @@ type ScheduledCaptureClaim = {
 export async function claimManualNotetakerDispatch(input: {
   workspaceId: string;
   capture: ScheduledCaptureClaim;
+  captureStatus?: "active" | "left";
   now?: Date;
 }) {
   const now = input.now || new Date();
@@ -104,7 +105,7 @@ export async function claimManualNotetakerDispatch(input: {
     .eq("workspace_id", input.workspaceId)
     .eq("id", input.capture.id)
     .eq("bot_id", input.capture.bot_id)
-    .eq("status", "active")
+    .eq("status", input.captureStatus || "active")
     .lt("manual_dispatch_claimed_at", staleBefore);
   if (staleError) throw staleError;
 
@@ -114,7 +115,7 @@ export async function claimManualNotetakerDispatch(input: {
     .eq("workspace_id", input.workspaceId)
     .eq("id", input.capture.id)
     .eq("bot_id", input.capture.bot_id)
-    .eq("status", "active")
+    .eq("status", input.captureStatus || "active")
     .is("manual_dispatch_claimed_at", null);
   if (input.capture.scheduled_join_at) {
     claim = claim.eq(
@@ -132,6 +133,7 @@ export async function releaseManualNotetakerDispatch(input: {
   captureId: string;
   botId: string;
   claimedAt: string;
+  captureStatus?: "active" | "left";
 }) {
   const { error } = await supabaseService
     .from("meet_bots")
@@ -139,7 +141,7 @@ export async function releaseManualNotetakerDispatch(input: {
     .eq("workspace_id", input.workspaceId)
     .eq("id", input.captureId)
     .eq("bot_id", input.botId)
-    .eq("status", "active")
+    .eq("status", input.captureStatus || "active")
     .eq("manual_dispatch_claimed_at", input.claimedAt);
   if (error) throw error;
 }

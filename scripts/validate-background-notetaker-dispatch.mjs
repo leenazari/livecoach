@@ -31,6 +31,7 @@ const rows = {
   upcoming_calls: [eventA, eventB].map((id, i) => ({ id, owner_id: i ? bob : alice, workspace_id: ws, scheduled_at: scheduledAt,
     meeting_url: "https://meet.google.com/abc-defg-hij", source: "manual", completed_at: null, title: "Team call", prep: null, visibility: "private" })),
   meet_bots: [], meet_capture_subscribers: [], meet_stream_tokens: [], interview_sessions: [],
+  interview_summaries: [], meet_utterances: [],
   app_config: [],
 };
 const queries = [], providerCreates = [], providerEdits = [], providerDeletes = [];
@@ -107,6 +108,7 @@ const dependencies = (name) => {
     ...load("lib/transcriber.ts", dependencies), getTranscriberIdentity: async (id) => ({ botName: `Notetaker ${id}`, coachHints: [], languageCode: "en" }),
   };
   if (name.startsWith("@/lib/")) return load(`${name.slice(2)}.ts`, dependencies);
+  if (name === "./meeting-url.ts" || name === "./scheduled-call-session.ts") return load(`lib/${name.slice(2)}`, dependencies);
   return require(name);
 };
 const route = load("app/api/meet/start/route.ts", dependencies);
@@ -331,6 +333,56 @@ try {
   failedRead = "app_config";
   await assert.rejects(getPrecallLeadMs({ workspaceId: ws, userId: alice }, null), /Read unavailable/, "A failed preference read is not treated as consent to a default schedule");
   failedRead = null;
+
+  // A 1 pm meeting starts 14 minutes late, after its first bot already left.
+  // Restart the same occurrence; keep its prep and the ended attempt on file.
+  scope = { workspaceId: ws, userId: alice }; browser = true;
+  rows.meet_bots.forEach(row => { row.status = "left"; });
+  rows.meet_capture_subscribers.forEach(row => { row.status = "ended"; });
+  const eventE = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const startAt = new Date(Date.now() - 14 * 60000).toISOString();
+  const notetakerLeftAt = new Date(Date.parse(startAt) + 60000).toISOString();
+  const { scheduledCallSessionId } = load("lib/scheduled-call-session.ts", dependencies);
+  const room = scheduledCallSessionId(eventE, startAt);
+  const savedBooking = { ...rows.upcoming_calls[0], id: eventE, scheduled_at: startAt, source: "google",
+    external_id: "late-booking", completed_at: null, prep: { private: "Saved call prep" } };
+  const priorAttempt = { id: "empty-attempt", workspace_id: ws, owner_id: alice, bot_id: "empty-provider",
+    session_id: room, status: "left", ended_at: notetakerLeftAt, manual_dispatch_claimed_at: null };
+  const savedSession = { workspace_id: ws, owner_id: alice, session_id: room, upcoming_id: eventE, transcript: null,
+    ended_at: notetakerLeftAt, brief: "Marketing priorities" };
+  const subscriber = { workspace_id: ws, owner_id: alice, session_id: room, upcoming_id: eventE,
+    capture_id: priorAttempt.id, status: "ended" };
+  rows.upcoming_calls.push(savedBooking); rows.meet_bots.push(priorAttempt);
+  rows.interview_sessions.push(savedSession); rows.meet_capture_subscribers.push(subscriber);
+  const restart = overrides => route.POST(new Request("https://crm.test/api/meet/start", { method: "POST", body: JSON.stringify({
+    meetingUrl: savedBooking.meeting_url, sessionId: room, upcomingId: eventE, restartEmpty: true, ...overrides,
+  }) }));
+  const alreadyCreated = providerCreates.length;
+  rows.meet_utterances.push({ id: "saved-speech", workspace_id: ws, bot_id: priorAttempt.bot_id });
+  assert.equal((await restart()).status, 409, "A finished recorded call must not start another capture");
+  rows.meet_utterances.pop();
+  assert.equal((await restart({ meetingUrl: "https://meet.google.com/wrong-occurrence" })).status, 409);
+  assert.equal((await restart({ sessionId: "lc-different-room" })).status, 409);
+  scope = { workspaceId: ws, userId: bob };
+  rows.workspace_members[1].status = "active";
+  assert.equal((await restart()).status, 403, "Another account cannot restart this private booking");
+  scope = { workspaceId: ws, userId: alice };
+  assert.equal(providerCreates.length, alreadyCreated, "Invalid restart requests never reach Recall");
+  const beforeBooking = JSON.stringify(savedBooking);
+  const beforeDeletes = providerDeletes.length;
+  const attempts = await Promise.all([restart(), restart()]);
+  assert.deepEqual(attempts.map(r => r.status).sort(), [200, 409]);
+  assert.equal(providerCreates.length, alreadyCreated + 1, "Two restart clicks produce one new provider request");
+  assert.equal(providerCreates.at(-1).metadata.session_id, room);
+  assert.equal(providerCreates.at(-1).join_at, undefined, "Restart is immediate");
+  assert.equal(providerDeletes.length, beforeDeletes, "Don't stop or overwrite the departed bot");
+  assert.equal(priorAttempt.ended_at, notetakerLeftAt);
+  assert.equal(priorAttempt.status, "left");
+  assert.notEqual(subscriber.capture_id, priorAttempt.id);
+  assert.equal(subscriber.status, "active");
+  assert.equal(savedSession.ended_at, null);
+  assert.equal(savedSession.brief, "Marketing priorities");
+  assert.equal(JSON.stringify(savedBooking), beforeBooking, "The schedule, link and prep are unchanged");
 
   console.log("Background dispatch, manual launch, per-account two-minute timing, shared earliest arrival, 15-minute idle/Teams wait, Google lobby cap, private focus preservation and two-user isolation passed");
 } finally {

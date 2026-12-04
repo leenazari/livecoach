@@ -201,6 +201,7 @@ const captureStates = [], captureEnds = [];
 const savedUtterances = [{ speaker: "Lee Nazari", text: "Good morning, everyone.", ts: "2026-10-05T09:00:01Z" }, { speaker: "Buyer", text: "Let us discuss the product release plan.", ts: "2026-10-05T09:00:02Z" }];
 let turns = 0, phase = "recording", available = true, canonicalRoom = "lc-lee-room", blockedStatus = null;
 let deferBackfill = null;
+let restarted = false, allowEmptyRestart = false;
 globalThis.WebSocket = class {
   constructor(url) { this.url = url; sockets.push(this); }
   close() {}
@@ -209,9 +210,18 @@ globalThis.fetch = async (url, options) => {
   calls.push({ url: String(url), options });
   if (String(url).startsWith("/api/meet/status") && blockedStatus) return Response.json({ error: "Live coaching is already open for a different call. End that call, then reopen this one." }, { status: blockedStatus });
   if (String(url).startsWith("/api/meet/status")) return Response.json(available ? {
-    sessionId: canonicalRoom, botId: "bot-a", botName: "Lee's notetaker", canResume: phase === "recording",
+    sessionId: canonicalRoom, botId: restarted ? "late-bot" : "bot-a", botName: "Lee's notetaker", canResume: phase === "recording",
     state: { phase, terminal: phase === "ended", message: phase, recording: phase === "recording", joined: phase === "recording", startedAt: "2026-10-05T09:00:00Z", endedAt: phase === "ended" ? "2026-10-05T10:00:00Z" : null },
   } : { error: "No notetaker request exists" }, { status: available ? 200 : 404 });
+  if (url === "/api/meet/start" && allowEmptyRestart) {
+    assert.deepEqual(JSON.parse(options.body), {
+      meetingUrl: "https://meet.google.com/abc-defg-hij", sessionId: "lc-lee-room",
+      upcomingId: eventA, restartEmpty: true,
+    });
+    restarted = true;
+    phase = "recording";
+    return Response.json({ botId: "late-bot", status: "joining" });
+  }
   if (url === "/api/meet/access") return Response.json({ token: "test", workerWs: "wss://worker.test", expiresAt: new Date(Date.now() + 3600000).toISOString(), coachHints: ["Lee Nazari"], teamHints: ["Kam"], botName: "Lee's notetaker" });
   if (String(url).startsWith("/api/meet/backfill")) {
     if (deferBackfill) await deferBackfill;
@@ -304,6 +314,18 @@ await act(async () => { window.dispatchEvent(new window.Event("focus")); });
 assert.match(document.body.textContent, /In call/i, "Resolving the conflict recovers the existing notetaker on returning to the tab");
 assert.equal(calls.slice(beforeUnblocked).some(c => c.url === "/api/meet/start"), false);
 
+phase = "ended";
+const beforeLateOpen = calls.length;
+await render({ restartEmptyCapture: true });
+assert.equal(calls.slice(beforeLateOpen).some(c => c.url === "/api/meet/start"), false, "A reopen is read-only");
+const restart = [...document.querySelectorAll("button")].find(button => button.textContent.trim() === "Restart notetaker");
+assert.ok(restart);
+allowEmptyRestart = true;
+await act(async () => { restart.click(); restart.click(); });
+allowEmptyRestart = false;
+assert.equal(calls.filter(c => c.url === "/api/meet/start").length, 1, "Double tapping restart sends only one request");
+assert.match(document.body.textContent, /In call/i, "The new notetaker reconnects in the same live workspace");
+
 let release;
 deferBackfill = new Promise((resolve) => { release = resolve; });
 await render();
@@ -311,7 +333,8 @@ const beforeUnmount = transcript.length;
 await act(async () => root.unmount());
 await act(async () => release());
 assert.equal(transcript.length, beforeUnmount, "A stale backfill cannot write into a different call after navigation");
-assert.equal(calls.some((c) => c.url === "/api/meet/start" || c.url === "/api/meet/stop"), false);
+assert.equal(calls.filter((c) => c.url === "/api/meet/start").length, 1);
+assert.equal(calls.some((c) => c.url === "/api/meet/stop"), false, "Restarting a terminal bot never asks it to stop again");
 globalThis.fetch = originalFetch;
 dom.window.close();
 
